@@ -1,71 +1,179 @@
 """
 NBA Gold Analytics Dashboard (Streamlit).
 
-This dashboard visualizes data from the Gold layer (Delta Lake/MinIO), allowing users
-to filter by season, date, game, and player. It features interactive tables and
-radar charts for performance analysis.
+Visualizes data from the Gold layer (Delta Lake/MinIO) with season/day/game/team/player
+filtering, Season Averages vs Game Performances views, KPI summary cards, overlaid
+multi-player radar comparisons, scoring-efficiency visuals, and team breakdowns.
 """
 
-import streamlit as st
-import polars as pl
-from deltalake import DeltaTable
-import plotly.graph_objects as go
 import html
 import os
-from datetime import date
-from typing import Optional, List, Dict, Any
+from typing import Dict, List
 
-st.set_page_config(page_title="NBA Gold Analytics", layout="wide")
+import polars as pl
+import streamlit as st
+from deltalake import DeltaTable
 
-NBA_GOLD = "#FFD700"
+from analytics import (
+    COMPARISON_PALETTE,
+    NBA_GOLD,
+    aggregate_season_averages,
+    build_radar_figure,
+    build_scoring_efficiency_chart,
+    build_team_scoring_chart,
+    build_team_summary_df,
+    compute_kpis,
+    fill_metric_nulls,
+    filter_by_teams,
+    filter_players,
+    render_player_card_html,
+)
+
+__all__ = ["fill_metric_nulls", "filter_players"]
+
+st.set_page_config(
+    page_title="PlaySynapse · NBA Gold Analytics",
+    page_icon="🏀",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
 st.markdown(
     f"""
     <style>
-    .player-title-small {{ font-size: 20px; font-weight: 800; color: {NBA_GOLD}; margin-bottom: 0px; }}
-    .stats-table {{ font-size: 12px; width: 100%; color: #ddd; border-collapse: collapse; }}
-    .stats-table td {{ padding: 2px; border-bottom: 1px solid #333; }}
-    div.stButton > button:first-child {{ background-color: #2b2b2b; color: white; border: 1px solid #FFD700; width: 100%; }}
+    .block-container {{
+        padding-top: 1.5rem;
+        padding-bottom: 2.5rem;
+    }}
+    .ps-hero {{
+        background: linear-gradient(135deg, #141A24 0%, #0E131B 100%);
+        border: 1px solid #243042;
+        border-left: 4px solid {NBA_GOLD};
+        border-radius: 10px;
+        padding: 1rem 1.25rem;
+        margin-bottom: 1rem;
+    }}
+    .ps-hero-title {{
+        font-size: 1.65rem;
+        font-weight: 800;
+        color: #F0F6FC;
+        margin: 0;
+        letter-spacing: -0.02em;
+    }}
+    .ps-hero-sub {{
+        color: #94A3B8;
+        font-size: 0.92rem;
+        margin-top: 0.25rem;
+    }}
+    .ps-pills {{
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.45rem;
+        margin-top: 0.65rem;
+    }}
+    .ps-pill {{
+        background: #1C2534;
+        border: 1px solid #2C3B52;
+        color: #CBD5E1;
+        font-size: 0.78rem;
+        padding: 0.2rem 0.6rem;
+        border-radius: 999px;
+    }}
+    .ps-pill b {{
+        color: {NBA_GOLD};
+    }}
+    div[data-testid="stMetric"] {{
+        background: #141A24;
+        border: 1px solid #222C3C;
+        border-radius: 10px;
+        padding: 0.85rem 1rem;
+    }}
+    .ps-player-card {{
+        background: #141A24;
+        border: 1px solid #243042;
+        border-radius: 10px;
+        padding: 0.9rem 1rem;
+        margin-bottom: 0.75rem;
+    }}
+    .ps-card-head {{
+        display: flex;
+        align-items: center;
+        gap: 0.75rem;
+        margin-bottom: 0.75rem;
+    }}
+    .ps-card-avatar {{
+        width: 58px;
+        height: 44px;
+        object-fit: cover;
+        border-radius: 6px;
+        background: #0B0E14;
+        border: 1px solid #263244;
+    }}
+    .ps-card-name {{
+        font-size: 1.05rem;
+        font-weight: 800;
+        line-height: 1.2;
+    }}
+    .ps-card-sub {{
+        font-size: 0.8rem;
+        color: #94A3B8;
+        margin-top: 0.15rem;
+    }}
+    .ps-card-grid {{
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 0.4rem;
+        margin-bottom: 0.65rem;
+    }}
+    .ps-stat-pill {{
+        background: #0B0E14;
+        border: 1px solid #1E293B;
+        border-radius: 6px;
+        padding: 0.35rem 0.25rem;
+        text-align: center;
+    }}
+    .ps-stat-val {{
+        display: block;
+        font-size: 1.02rem;
+        font-weight: 700;
+        color: #F8FAFC;
+    }}
+    .ps-stat-lbl {{
+        display: block;
+        font-size: 0.68rem;
+        color: #94A3B8;
+        letter-spacing: 0.04em;
+    }}
+    .ps-card-splits {{
+        display: flex;
+        justify-content: space-between;
+        font-size: 0.78rem;
+        color: #CBD5E1;
+        border-top: 1px solid #1E293B;
+        padding-top: 0.5rem;
+    }}
+    .ps-hint-box {{
+        background: #141A24;
+        border: 1px dashed #334155;
+        border-radius: 10px;
+        padding: 1.1rem 1.25rem;
+        color: #CBD5E1;
+        font-size: 0.92rem;
+        margin-top: 0.5rem;
+    }}
+    .ps-empty-box {{
+        background: #141A24;
+        border: 1px solid #2C3B52;
+        border-radius: 10px;
+        padding: 2rem 1.5rem;
+        text-align: center;
+        color: #CBD5E1;
+        margin-top: 1rem;
+    }}
     </style>
-""",
+    """,
     unsafe_allow_html=True,
 )
-
-
-METRIC_COLS = ["pts", "reb", "ast", "stl", "blk", "pct_fg"]
-
-
-def fill_metric_nulls(df: pl.DataFrame) -> pl.DataFrame:
-    """
-    Replaces nulls with 0 in the numeric metric columns that are present.
-
-    Args:
-        df (pl.DataFrame): Gold play-by-play data.
-
-    Returns:
-        pl.DataFrame: The data with null metrics filled with 0.
-    """
-    cols = [c for c in METRIC_COLS if c in df.columns]
-    return df.with_columns([pl.col(c).fill_null(0) for c in cols])
-
-
-def filter_players(df: pl.DataFrame, search: str) -> pl.DataFrame:
-    """
-    Filters rows by a literal (non-regex), case-insensitive player name match.
-
-    Args:
-        df (pl.DataFrame): Data with a 'player_name' column.
-        search (str): Text typed by the user.
-
-    Returns:
-        pl.DataFrame: The matching rows (all rows if the search is empty).
-    """
-    search = search.strip().lower()
-    if not search:
-        return df
-    return df.filter(
-        pl.col("player_name").str.to_lowercase().str.contains(search, literal=True)
-    )
-
 
 GOLD_PATH = os.getenv("GOLD_DELTA_PATH", "s3://gold/nba/pbp/")
 CACHE_TTL = 3600
@@ -74,9 +182,6 @@ CACHE_TTL = 3600
 def get_storage_options() -> Dict[str, str]:
     """
     Builds the MinIO (S3-compatible) storage options from the environment.
-
-    Returns:
-        Dict[str, str]: Storage options for deltalake / polars.
     """
     return {
         "AWS_ENDPOINT_URL": os.getenv("MINIO_ENDPOINT", "http://minio:9000"),
@@ -90,35 +195,18 @@ def get_storage_options() -> Dict[str, str]:
 @st.cache_data(ttl=CACHE_TTL)
 def get_seasons() -> List[str]:
     """
-    Lists the available seasons using only the Delta transaction log
-    (partition values of the data files); no data file is read.
-
-    Returns:
-        List[str]: Seasons sorted from newest to oldest.
-
-    Raises:
-        Exception: If the Delta table cannot be read (errors are not cached).
+    Lists the available seasons using only the Delta transaction log.
     """
     table = DeltaTable(GOLD_PATH, storage_options=get_storage_options())
     actions = pl.DataFrame(table.get_add_actions(flatten=True))
-    seasons = actions["partition.season"].drop_nulls().cast(pl.Utf8).unique()
-    return seasons.sort(descending=True).to_list()
+    seasons_col = actions["partition.season"].drop_nulls().cast(pl.Utf8).unique()
+    return seasons_col.sort(descending=True).to_list()
 
 
 @st.cache_data(ttl=CACHE_TTL, max_entries=2)
 def get_season_data(season: str) -> pl.DataFrame:
     """
-    Loads the Gold play-by-play rows of a single season. The filter on the
-    'season' partition column lets Delta skip every other season's files.
-
-    Args:
-        season (str): Season to load (e.g. '2024-25').
-
-    Returns:
-        pl.DataFrame: The season's data with normalized types and no null metrics.
-
-    Raises:
-        Exception: If the Delta table cannot be read (errors are not cached).
+    Loads the Gold play-by-play rows of a single season.
     """
     lf = pl.scan_delta(GOLD_PATH, storage_options=get_storage_options())
     df = lf.filter(pl.col("season") == season).collect()
@@ -133,12 +221,60 @@ def get_season_data(season: str) -> pl.DataFrame:
     return fill_metric_nulls(df)
 
 
+def _reset_filters() -> None:
+    st.session_state["view_mode_key"] = "Game Performances"
+    st.session_state["teams_key"] = []
+    st.session_state["use_date_key"] = False
+    st.session_state["sel_game"] = "ALL"
+    st.session_state["search_key"] = ""
+
+
+def _render_filter_pills(
+    season: str,
+    view_mode: str,
+    game_label: str,
+    teams: List[str],
+    search: str,
+    date_label: str,
+) -> str:
+    pills = [
+        f"<span class='ps-pill'><b>Season:</b> {html.escape(season)}</span>",
+        f"<span class='ps-pill'><b>Mode:</b> {html.escape(view_mode)}</span>",
+    ]
+    if date_label:
+        pills.append(
+            f"<span class='ps-pill'><b>Date:</b> {html.escape(date_label)}</span>"
+        )
+    if game_label != "All games":
+        pills.append(
+            f"<span class='ps-pill'><b>Game:</b> {html.escape(game_label)}</span>"
+        )
+    if teams:
+        joined = ", ".join(teams[:5]) + ("…" if len(teams) > 5 else "")
+        pills.append(
+            f"<span class='ps-pill'><b>Teams:</b> {html.escape(joined)}</span>"
+        )
+    if search.strip():
+        pills.append(
+            f"<span class='ps-pill'><b>Player:</b> “{html.escape(search.strip())}”</span>"
+        )
+    return f"<div class='ps-pills'>{''.join(pills)}</div>"
+
+
+# --------------------------------------------------------------------------
+# Sidebar Controls
+# --------------------------------------------------------------------------
 st.sidebar.title("🏀 NBA Control Panel")
 
-
-if st.sidebar.button("🔄 Reload Data"):
-    st.cache_data.clear()
-    st.rerun()
+btn_col1, btn_col2 = st.sidebar.columns(2)
+with btn_col1:
+    if st.button("🔄 Reload", use_container_width=True):
+        st.cache_data.clear()
+        st.rerun()
+with btn_col2:
+    if st.button("↺ Reset", use_container_width=True):
+        _reset_filters()
+        st.rerun()
 
 st.sidebar.divider()
 
@@ -148,228 +284,372 @@ except Exception as e:
     st.error(f"Error loading Delta Lake: {e}")
     seasons = []
 
-if seasons:
-    sel_season = st.sidebar.selectbox("📅 Season:", seasons, key="season_key")
+if not seasons:
+    st.error("Could not load data from Gold layer.")
+    st.stop()
 
-    try:
-        df_season = get_season_data(sel_season)
-    except Exception as e:
-        st.error(f"Error loading Delta Lake: {e}")
-        st.stop()
+sel_season = st.sidebar.selectbox("📅 Season", seasons, key="season_key")
 
-    use_date = st.sidebar.checkbox("Filter by specific day", value=False)
+try:
+    df_season = get_season_data(sel_season)
+except Exception as e:
+    st.error(f"Error loading Delta Lake: {e}")
+    st.stop()
 
-    if use_date:
-        max_d = df_season["game_date"].max()
-        sel_date = st.sidebar.date_input("Day:", max_d, key="date_key")
-        df_period = df_season.filter(pl.col("game_date") == sel_date)
-    else:
-        df_period = df_season
+view_mode = st.sidebar.radio(
+    "📊 View Mode",
+    options=["Game Performances", "Season Averages"],
+    horizontal=True,
+    key="view_mode_key",
+)
+is_aggregated = view_mode == "Season Averages"
 
-    games_meta = df_period.unique(subset=["game_id"]).sort(
-        ["game_date", "team"], descending=True
+available_teams = sorted(
+    {str(t) for t in df_season["team"].drop_nulls().unique().to_list() if t}
+)
+selected_teams = st.sidebar.multiselect(
+    "🏀 Teams",
+    options=available_teams,
+    placeholder="All teams",
+    key="teams_key",
+)
+
+use_date = st.sidebar.checkbox(
+    "Filter by specific day", value=False, key="use_date_key"
+)
+date_label = ""
+if use_date:
+    min_d = df_season["game_date"].min()
+    max_d = df_season["game_date"].max()
+    sel_date = st.sidebar.date_input(
+        "Day",
+        value=max_d,
+        min_value=min_d,
+        max_value=max_d,
+        key="date_key",
     )
+    df_period = df_season.filter(pl.col("game_date") == sel_date)
+    date_label = sel_date.strftime("%d/%m/%Y")
+else:
+    df_period = df_season
 
-    game_map = {"ALL": "All games"}
-    for row in games_meta.iter_rows(named=True):
-        gid = row["game_id"]
-        t1, t2 = sorted([row["team"], row["opponent"]])
-        date_str = row["game_date"].strftime("%d/%m")
-        label = f"{t1} vs {t2} ({date_str})"
-        game_map[gid] = label
+df_period = filter_by_teams(df_period, selected_teams)
 
-    available_ids = list(game_map.keys())
+games_meta = df_period.unique(subset=["game_id"]).sort(
+    ["game_date", "team"], descending=True
+)
+game_map = {"ALL": "All games"}
+for row in games_meta.iter_rows(named=True):
+    gid = row["game_id"]
+    t1, t2 = sorted([str(row["team"]), str(row["opponent"])])
+    d_str = row["game_date"].strftime("%d/%m")
+    game_map[gid] = f"{t1} vs {t2} ({d_str})"
 
-    if st.session_state.get("sel_game") not in available_ids:
-        st.session_state["sel_game"] = "ALL"
+available_ids = list(game_map.keys())
+if st.session_state.get("sel_game") not in available_ids:
+    st.session_state["sel_game"] = "ALL"
 
+if is_aggregated:
+    selected_game_id = "ALL"
+    st.sidebar.caption("Game filter applies in Game Performances mode.")
+else:
     selected_game_id = st.sidebar.selectbox(
-        "🏟️ Select Game:",
+        "🏟️ Select Game",
         options=available_ids,
         format_func=lambda x: game_map[x],
         key="sel_game",
     )
 
-    if selected_game_id != "ALL":
-        df_final = df_period.filter(pl.col("game_id") == selected_game_id)
+df_filtered = (
+    df_period.filter(pl.col("game_id") == selected_game_id)
+    if selected_game_id != "ALL"
+    else df_period
+)
+
+search = st.sidebar.text_input(
+    "🔍 Search player",
+    placeholder="e.g. LeBron, Jokic...",
+    key="search_key",
+)
+df_filtered = filter_players(df_filtered, search)
+
+if is_aggregated:
+    df_final = aggregate_season_averages(df_filtered)
+else:
+    df_final = df_filtered.sort("pts", descending=True)
+
+st.sidebar.markdown("---")
+with st.sidebar.expander("📚 Glossary & Benchmarks", expanded=False):
+    st.markdown(
+        """
+        **Data Source:** NBA Stats API (Gold Delta Lake)
+
+        **Box Score Metrics:**
+        * **PTS / PPG**: Points Scored (or per game)
+        * **REB / RPG**: Total Rebounds
+        * **AST / APG**: Assists
+        * **STL / BLK**: Steals & Blocks (**DEF** = STL + BLK)
+        * **TOV**: Turnovers
+        * **FG% / 3P% / FT%**: Field Goal, 3-Point & Free Throw %
+
+        **Radar Chart Benchmarks (100%):**
+        * 🎯 **PTS**: 40+ · 🏀 **REB**: 15+ · 🤝 **AST**: 12+
+        * 🛡️ **DEF**: 6+ · 🔥 **EFF**: 100% FG
+        """
+    )
+
+# --------------------------------------------------------------------------
+# Main Dashboard Area
+# --------------------------------------------------------------------------
+filter_pills_html = _render_filter_pills(
+    season=sel_season,
+    view_mode=view_mode,
+    game_label=game_map.get(selected_game_id, "All games"),
+    teams=selected_teams,
+    search=search,
+    date_label=date_label,
+)
+
+st.markdown(
+    f"""
+    <div class="ps-hero">
+      <div class="ps-hero-title">🏟️ PlaySynapse · NBA Gold Analytics</div>
+      <div class="ps-hero-sub">Historical lakehouse explorer for player box scores, efficiency splits, and multi-player comparisons.</div>
+      {filter_pills_html}
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
+
+if df_final.is_empty():
+    st.markdown(
+        """
+        <div class="ps-empty-box">
+          <h3 style="margin-top:0;">No matching player records</h3>
+          <p style="color:#94A3B8; margin-bottom:0;">
+            Try clearing your player search, broadening team/date filters, or clicking <b>↺ Reset</b> in the sidebar.
+          </p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    st.stop()
+
+unique_games = (
+    int(df_filtered["game_id"].n_unique()) if "game_id" in df_filtered.columns else 0
+)
+kpis = compute_kpis(df_final, is_aggregated=is_aggregated, total_games=unique_games)
+
+k1, k2, k3, k4 = st.columns(4)
+with k1:
+    label = "Players (GP Scope)" if is_aggregated else "Games / Performances"
+    value = (
+        f"{kpis['records_count']:,} players"
+        if is_aggregated
+        else f"{kpis['games_count']:,} games"
+    )
+    delta = (
+        f"{kpis['games_count']:,} games covered"
+        if is_aggregated
+        else f"{kpis['records_count']:,} player lines · {kpis['avg_fg_pct']*100:.1f}% FG"
+    )
+    st.metric(label, value, delta=delta, delta_color="off")
+
+with k2:
+    top_pts = kpis["top_scorer"]
+    if top_pts:
+        unit = "PPG" if is_aggregated else "PTS"
+        val_fmt = f"{top_pts['pts']:.1f} {unit}" if is_aggregated else f"{int(top_pts['pts'])} {unit}"
+        st.metric(
+            "Scoring Leader",
+            val_fmt,
+            delta=f"{top_pts['name']} ({top_pts['team']})",
+            delta_color="off",
+        )
+
+with k3:
+    top_ast = kpis["top_playmaker"]
+    if top_ast:
+        unit = "APG" if is_aggregated else "AST"
+        val_fmt = f"{top_ast['ast']:.1f} {unit}" if is_aggregated else f"{int(top_ast['ast'])} {unit}"
+        st.metric(
+            "Playmaking Leader",
+            val_fmt,
+            delta=f"{top_ast['name']} ({top_ast['team']})",
+            delta_color="off",
+        )
+
+with k4:
+    top_reb = kpis["top_rebounder"]
+    if top_reb:
+        unit = "RPG" if is_aggregated else "REB"
+        val_fmt = f"{top_reb['reb']:.1f} {unit}" if is_aggregated else f"{int(top_reb['reb'])} {unit}"
+        st.metric(
+            "Rebounding Leader",
+            val_fmt,
+            delta=f"{top_reb['name']} ({top_reb['team']})",
+            delta_color="off",
+        )
+
+tab_board, tab_visuals, tab_teams = st.tabs(
+    ["📋 Leaderboard & Comparison", "📈 Visual Insights", "🏆 Team Breakdown"]
+)
+
+with tab_board:
+    st.caption(
+        f"Showing {len(df_final):,} {'players' if is_aggregated else 'box score records'}. "
+        "Select up to 4 rows to compare side-by-side."
+    )
+
+    df_display = df_final.with_columns(
+        [
+            (pl.col("pct_fg") * 100.0).round(1).alias("pct_fg"),
+            (pl.col("pct_3") * 100.0).round(1).alias("pct_3"),
+            (pl.col("pct_ft") * 100.0).round(1).alias("pct_ft"),
+        ]
+    )
+
+    if is_aggregated:
+        display_cols = [
+            "player_name",
+            "team",
+            "gp",
+            "pts",
+            "reb",
+            "ast",
+            "stl",
+            "blk",
+            "tov",
+            "pct_fg",
+            "pct_3",
+            "pct_ft",
+        ]
     else:
-        df_final = df_period
-
-    search = st.sidebar.text_input("🔍 Search player:")
-    df_final = filter_players(df_final, search)
-
-    df_final = df_final.sort("pts", descending=True)
-
-    st.sidebar.markdown("---")
-    with st.sidebar.expander("📚 Glossary & Method", expanded=False):
-        st.markdown("""
-        **Data Source:**
-        
-        NBA Stats API
-        
-        **Metrics:**
-        * **PTS**: Points Scored
-        * **REB**: Total Rebounds
-        * **AST**: Assists
-        * **FG%**: Field Goal Percentage (Made/Attempted)
-        * **DEF**: Defensive Actions (Steals + Blocks)
-        
-        **Radar Chart Normalization:**
-        Shapes are drawn relative to these 'Elite' benchmarks:
-        * 🎯 **PTS**: 40+ = 100%
-        * 🏀 **REB**: 15+ = 100%
-        * 🤝 **AST**: 12+ = 100%
-        * 🛡️ **DEF**: 6+ = 100%
-        * 🔥 **EFF**: 100% FG = 100%
-        """)
-
-    st.title("🏟️ Game Center")
-
-    if not df_final.is_empty():
-        st.write(f"Showing {len(df_final)} records")
-
         display_cols = [
             "player_name",
             "team",
             "pts",
             "reb",
             "ast",
+            "stl",
+            "blk",
+            "tov",
             "pct_fg",
+            "pct_3",
+            "pct_ft",
             "game_date",
         ]
-
         if selected_game_id == "ALL":
             display_cols.insert(2, "opponent")
 
-        event = st.dataframe(
-            df_final.select(display_cols),
+    num_fmt = "%.1f" if is_aggregated else "%d"
+    event = st.dataframe(
+        df_display.select(display_cols),
+        width="stretch",
+        hide_index=True,
+        on_select="rerun",
+        selection_mode="multi-row",
+        height=470,
+        column_config={
+            "player_name": st.column_config.TextColumn("Player", width="medium"),
+            "team": st.column_config.TextColumn("Team", width="small"),
+            "opponent": st.column_config.TextColumn("Opp", width="small"),
+            "gp": st.column_config.NumberColumn("GP", format="%d", help="Games Played"),
+            "pts": st.column_config.NumberColumn("PPG" if is_aggregated else "PTS", format=num_fmt),
+            "reb": st.column_config.NumberColumn("RPG" if is_aggregated else "REB", format=num_fmt),
+            "ast": st.column_config.NumberColumn("APG" if is_aggregated else "AST", format=num_fmt),
+            "stl": st.column_config.NumberColumn("STL", format=num_fmt),
+            "blk": st.column_config.NumberColumn("BLK", format=num_fmt),
+            "tov": st.column_config.NumberColumn("TOV", format=num_fmt),
+            "pct_fg": st.column_config.ProgressColumn(
+                "FG%",
+                format="%.1f%%",
+                min_value=0,
+                max_value=100,
+                help="Field Goal Percentage",
+            ),
+            "pct_3": st.column_config.NumberColumn("3P%", format="%.1f%%"),
+            "pct_ft": st.column_config.NumberColumn("FT%", format="%.1f%%"),
+            "game_date": st.column_config.DateColumn("Date", format="DD/MM/YY"),
+        },
+    )
+
+    selected_indices = event.selection.rows
+    if selected_indices:
+        st.divider()
+        st.subheader("📊 Player Comparison")
+        if len(selected_indices) > 4:
+            st.info(
+                f"Showing the first 4 of {len(selected_indices)} selected players."
+            )
+
+        selected_players = [
+            df_final.row(idx, named=True) for idx in selected_indices[:4]
+        ]
+
+        radar_col, cards_col = st.columns([5, 6], gap="large")
+        with radar_col:
+            radar_fig = build_radar_figure(
+                selected_players, is_aggregated=is_aggregated
+            )
+            st.plotly_chart(
+                radar_fig,
+                width="stretch",
+                key=f"radar_compare_{'_'.join(str(i) for i in selected_indices[:4])}",
+            )
+        with cards_col:
+            card_cols = st.columns(min(2, len(selected_players)))
+            for idx, player_row in enumerate(selected_players):
+                accent = COMPARISON_PALETTE[idx % len(COMPARISON_PALETTE)]
+                with card_cols[idx % 2]:
+                    st.markdown(
+                        render_player_card_html(
+                            player_row, accent_color=accent, is_aggregated=is_aggregated
+                        ),
+                        unsafe_allow_html=True,
+                    )
+    else:
+        st.markdown(
+            """
+            <div class="ps-hint-box">
+              👆 <b>Compare Players:</b> Click checkboxes on up to <b>4 rows</b> in the leaderboard above to overlay their performance radars and shooting splits side-by-side.
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+with tab_visuals:
+    st.subheader("🎯 Scoring Volume vs. Field Goal Efficiency")
+    st.caption(
+        "Top 40 scorers in the active filter slice. Bubble size scales with combined Rebounds + Assists."
+    )
+    scatter_fig = build_scoring_efficiency_chart(
+        df_final, is_aggregated=is_aggregated, top_n=40
+    )
+    st.plotly_chart(scatter_fig, width="stretch", key="scoring_efficiency_scatter")
+
+with tab_teams:
+    st.subheader("🏆 Team Scoring & Efficiency Breakdown")
+    chart_col, table_col = st.columns([6, 5], gap="large")
+    with chart_col:
+        team_fig = build_team_scoring_chart(df_filtered, top_n=15)
+        st.plotly_chart(team_fig, width="stretch", key="team_scoring_bar")
+    with table_col:
+        team_summary = build_team_summary_df(df_filtered)
+        st.dataframe(
+            team_summary,
             width="stretch",
             hide_index=True,
-            on_select="rerun",
-            selection_mode="multi-row",
-            height=500,
+            height=420,
             column_config={
-                "player_name": st.column_config.TextColumn(
-                    "Player", help="Full name of the player"
-                ),
-                "team": st.column_config.TextColumn(
-                    "Team", help="Player's Team Tricode"
-                ),
-                "opponent": st.column_config.TextColumn(
-                    "Opponent", help="Opponent Team Tricode"
-                ),
-                "pts": st.column_config.NumberColumn(
-                    "PTS", format="%d", help="Points Scored"
-                ),
-                "reb": st.column_config.NumberColumn(
-                    "REB", format="%d", help="Total Rebounds"
-                ),
-                "ast": st.column_config.NumberColumn(
-                    "AST", format="%d", help="Total Assists"
-                ),
-                "pct_fg": st.column_config.ProgressColumn(
-                    "FG%",
-                    format="%.2f",
-                    min_value=0,
-                    max_value=1,
-                    help="Field Goal Percentage",
-                ),
-                "game_date": st.column_config.DateColumn(
-                    "Date", format="DD/MM/YY", help="Game Date"
+                "team": st.column_config.TextColumn("Team"),
+                "players": st.column_config.NumberColumn("Players", format="%d"),
+                "games": st.column_config.NumberColumn("Games", format="%d"),
+                "avg_pts": st.column_config.NumberColumn("PTS/G", format="%.1f"),
+                "avg_reb": st.column_config.NumberColumn("REB/G", format="%.1f"),
+                "avg_ast": st.column_config.NumberColumn("AST/G", format="%.1f"),
+                "fg_pct": st.column_config.ProgressColumn(
+                    "FG%", format="%.1f%%", min_value=0, max_value=100
                 ),
             },
         )
-
-        selected_indices = event.selection.rows
-        if selected_indices:
-            st.divider()
-            st.subheader("📊 Performance Analysis")
-
-            display_indices = selected_indices[:4]
-            cols = st.columns(len(display_indices))
-
-            for i, idx in enumerate(display_indices):
-                try:
-                    p = df_final.row(idx, named=True)
-
-                    with cols[i]:
-                        st.markdown(
-                            f"<p class='player-title-small'>{html.escape(str(p['player_name']))}</p>",
-                            unsafe_allow_html=True,
-                        )
-                        st.caption(f"{p['team']} vs {p['opponent']}")
-
-                        st.image(
-                            f"https://cdn.nba.com/headshots/nba/latest/1040x760/{p['player_id']}.png",
-                            width=160,
-                        )
-
-                        st.markdown(
-                            f"""
-                        <table class='stats-table'>
-                            <tr><td><b>PTS:</b> {p['pts']}</td><td><b>AST:</b> {p['ast']}</td></tr>
-                            <tr><td><b>REB:</b> {p['reb']}</td><td><b>FG%:</b> {p['pct_fg']:.2f}</td></tr>
-                        </table>
-                        """,
-                            unsafe_allow_html=True,
-                        )
-
-                        r_normalized = [
-                            min(p["pts"] / 40, 1),
-                            min(p["reb"] / 15, 1),
-                            min(p["ast"] / 12, 1),
-                            min((p["stl"] + p["blk"]) / 6, 1),
-                            p["pct_fg"],
-                        ]
-
-                        r_absolute = [
-                            p["pts"],
-                            p["reb"],
-                            p["ast"],
-                            (p["stl"] + p["blk"]),
-                            f"{p['pct_fg']*100:.1f}%",
-                        ]
-
-                        categories = ["PTS", "REB", "AST", "DEF", "EFF"]
-
-                        fig = go.Figure(
-                            data=go.Scatterpolar(
-                                r=r_normalized,
-                                theta=categories,
-                                fill="toself",
-                                fillcolor=NBA_GOLD,
-                                line_color=NBA_GOLD,
-                                opacity=0.5,
-                                customdata=r_absolute,
-                                hovertemplate="<b>%{theta}</b><br>Value: %{customdata}<extra></extra>",
-                            )
-                        )
-
-                        fig.update_layout(
-                            polar=dict(
-                                radialaxis=dict(visible=False, range=[0, 1]),
-                                angularaxis=dict(
-                                    gridcolor="#444",
-                                    tickfont=dict(size=10, color="white"),
-                                ),
-                            ),
-                            height=250,
-                            margin=dict(l=30, r=30, t=20, b=20),
-                            paper_bgcolor="rgba(0,0,0,0)",
-                            showlegend=False,
-                        )
-                        st.plotly_chart(
-                            fig,
-                            width="stretch",
-                            key=f"radar_{p['player_id']}_{idx}",
-                        )
-                except Exception as e:
-                    st.error(f"Error rendering player: {e}")
-        else:
-            st.info(
-                "👆 Select players in the table to compare their performance radars."
-            )
-    else:
-        st.warning("No data available with current filters.")
-else:
-    st.error("Could not load data from Gold layer.")
