@@ -425,6 +425,11 @@ def aggregate_gold(
         ]
     )
 
+    # Non-player actors (e.g. coach technical fouls) carry a personid but no
+    # name anywhere (not in the PBP, not in commonallplayers): they are not
+    # players, so they do not belong in the player-stats Gold table.
+    final_df = final_df.filter(pl.col("player_name").is_not_null())
+
     for col_name, dtype in DASHBOARD_GOLD_SCHEMA.items():
         if col_name not in final_df.columns:
             final_df = final_df.with_columns(pl.lit(None, dtype=dtype).alias(col_name))
