@@ -17,6 +17,7 @@ from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 import gradio as gr
 from groq import Groq
 from kafka import KafkaConsumer
+from kafka.serializer import Deserializer
 
 from ui import (
     CUSTOM_CSS,
@@ -41,8 +42,6 @@ MAX_PLAY_LOGS = 40  # Raw play-by-play entries kept per game
 KAFKA_RETRY_SECONDS = 5
 
 FALLBACK_COMMENTARY = "¡Daimiel, algo pasa en la centralita!"
-
-_GRADIO_MAJOR = int(str(getattr(gr, "__version__", "4.0.0")).split(".")[0])
 
 _groq_client: Optional[Groq] = None
 _groq_lock = threading.Lock()
@@ -148,6 +147,13 @@ def _decode_message(raw: bytes) -> Optional[Dict[str, Any]]:
     return value if isinstance(value, dict) else None
 
 
+class JsonEventDeserializer(Deserializer):
+    """kafka-python 3 deserializer: raw bytes -> event dict (None if invalid)."""
+
+    def deserialize(self, topic: str, headers: Any, data: bytes) -> Optional[Dict[str, Any]]:
+        return _decode_message(data) if data is not None else None
+
+
 def kafka_worker() -> None:
     """Background thread that consumes events from Redpanda/Kafka, reconnecting on failure."""
     while True:
@@ -156,7 +162,7 @@ def kafka_worker() -> None:
             consumer = KafkaConsumer(
                 REDPANDA_TOPIC,
                 bootstrap_servers=[REDPANDA_SERVER],
-                value_deserializer=_decode_message,
+                value_deserializer=JsonEventDeserializer(),
                 auto_offset_reset="latest",
             )
             with state.lock:
@@ -325,11 +331,8 @@ def update_dropdown(current: Optional[str] = None) -> Any:
 
 def build_demo() -> gr.Blocks:
     """Constructs the Gradio Blocks application."""
-    blocks_kwargs: Dict[str, Any] = {"title": "NBA AI Live · PlaySynapse"}
-    if _GRADIO_MAJOR < 6:
-        blocks_kwargs["css"] = CUSTOM_CSS
-
-    with gr.Blocks(**blocks_kwargs) as demo:
+    # Gradio 6: css/theme/head are passed to launch(), not to gr.Blocks().
+    with gr.Blocks(title="NBA AI Live · PlaySynapse") as demo:
         with gr.Column(elem_classes="ps-live-shell"):
             gr.HTML(
                 """
@@ -408,10 +411,4 @@ def build_demo() -> gr.Blocks:
 if __name__ == "__main__":
     threading.Thread(target=kafka_worker, daemon=True).start()
     demo = build_demo()
-    launch_kwargs: Dict[str, Any] = {
-        "server_name": "0.0.0.0",
-        "server_port": 7860,
-    }
-    if _GRADIO_MAJOR >= 6:
-        launch_kwargs["css"] = CUSTOM_CSS
-    demo.launch(**launch_kwargs)
+    demo.launch(server_name="0.0.0.0", server_port=7860, css=CUSTOM_CSS)
