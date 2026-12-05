@@ -8,6 +8,7 @@ It enriches events with AI prompts for commentary generation and formats the dat
 from typing import Dict, List, Any, Optional
 import requests
 import json
+import time
 from datetime import datetime
 
 if "transformer" not in globals():
@@ -15,12 +16,26 @@ if "transformer" not in globals():
 
 
 CACHED_TEAMS = {}
+FAILED_FETCHES: Dict[str, float] = {}
+RETRY_AFTER_SECONDS = 60
 
 
 def fetch_team_names(game_id: str) -> Optional[Dict[str, str]]:
-    """Obtains team names and tricodes using the NBA boxscore."""
-    if not game_id or game_id in CACHED_TEAMS:
-        return CACHED_TEAMS.get(game_id)
+    """
+    Obtains team names and tricodes using the NBA boxscore.
+
+    Successful lookups are cached for the process lifetime. Failed lookups
+    (HTTP error, timeout) are negatively cached for RETRY_AFTER_SECONDS so a
+    broken boxscore does not trigger a blocking HTTP call for every event.
+    """
+    if not game_id:
+        return None
+    if game_id in CACHED_TEAMS:
+        return CACHED_TEAMS[game_id]
+
+    failed_at = FAILED_FETCHES.get(game_id)
+    if failed_at is not None and time.monotonic() - failed_at < RETRY_AFTER_SECONDS:
+        return None
 
     url = f"https://cdn.nba.com/static/json/liveData/boxscore/boxscore_{game_id}.json"
     headers = {
@@ -42,20 +57,30 @@ def fetch_team_names(game_id: str) -> Optional[Dict[str, str]]:
                 "away_tri": a.get("teamTricode", "AWAY"),
             }
             CACHED_TEAMS[game_id] = info
+            FAILED_FETCHES.pop(game_id, None)
             return info
+        print(f"⚠️ NBA CDN returned HTTP {res.status_code} for game {game_id}")
     except Exception as e:
         print(f"⚠️ Error accessing NBA CDN ({game_id}): {e}")
+    FAILED_FETCHES[game_id] = time.monotonic()
     return None
 
 
-def generar_prompt_nba(row: Dict[str, Any]) -> str:
-    """Generates a structured prompt for the AI commentator based on the event row."""
+def generar_prompt_nba(row: Dict[str, Any], clock: Optional[str] = None) -> str:
+    """
+    Generates a structured prompt for the AI commentator based on the event row.
+
+    Args:
+        row (Dict[str, Any]): Raw event data.
+        clock (str, optional): Already formatted game clock (MM:SS). If omitted,
+            the raw 'clock' value from the row is used.
+    """
 
     h_score = row.get("scoreHome") or row.get("homeScore", 0)
     a_score = row.get("scoreAway") or row.get("awayScore", 0)
     marcador = f"{h_score}-{a_score}"
 
-    reloj = row.get("clock", "00:00")
+    reloj = clock if clock is not None else row.get("clock", "00:00")
     periodo = row.get("period", 1)
     jugador = row.get("playerName", "Jugador")
     equipo = row.get("teamTricode", "N/A")
@@ -173,7 +198,7 @@ def transform(messages: List[Dict], *args, **kwargs) -> List[Dict]:
                 clock = clock_raw.replace("PT", "").replace("M", ":").replace("S", "")
                 p = clock.split(":")
                 clock = f"{p[0].zfill(2)}:{p[1][:2]}"
-            except:
+            except Exception:
                 pass
 
         period = data.get("period", "0")
@@ -185,7 +210,7 @@ def transform(messages: List[Dict], *args, **kwargs) -> List[Dict]:
             "clock": clock,
             "period": period,
             "description": data.get("description", "Acción de juego"),
-            "ai_input": generar_prompt_nba(data),
+            "ai_input": generar_prompt_nba(data, clock=str(clock)),
             "ingestion_time": datetime.now().isoformat(),
         }
 

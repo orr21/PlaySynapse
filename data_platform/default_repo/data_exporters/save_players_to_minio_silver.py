@@ -1,5 +1,15 @@
+"""
+Data Exporter: save_players_to_minio_silver.
+
+Saves cleaned Player data to MinIO (Silver Layer) using Delta Lake.
+Partitions by season and replaces only the seasons present in the input.
+"""
+
 import os
 import polars as pl
+
+if "data_exporter" not in globals():
+    from mage_ai.data_preparation.decorators import data_exporter
 
 
 @data_exporter
@@ -34,7 +44,6 @@ def export_players_to_delta_silver(df, **kwargs):
             "s3://silver/nba/players/",
             mode="overwrite",
             storage_options=storage_options,
-            overwrite_schema=True,
             delta_write_options=delta_write_options,
         )
         print(f"✅ Silver Players actualizado por Season. Predicado: {predicate}")

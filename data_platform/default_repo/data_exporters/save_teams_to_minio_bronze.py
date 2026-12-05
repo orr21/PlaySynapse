@@ -1,8 +1,18 @@
+"""
+Data Exporter: save_teams_to_minio_bronze.
+
+Saves raw Team data to MinIO (Bronze Layer).
+Partitions by ingestion date.
+"""
+
 import boto3
 import json
 import os
 import polars as pl
 from datetime import datetime
+
+if "data_exporter" not in globals():
+    from mage_ai.data_preparation.decorators import data_exporter
 
 
 @data_exporter

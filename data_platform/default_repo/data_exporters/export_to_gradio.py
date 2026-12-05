@@ -25,7 +25,11 @@ class RedpandaGoldSink(BasePythonSink):
     def init_client(self):
         self.topic = "nba_gold_events"
         self.producer = KafkaProducer(
-            bootstrap_servers=[os.getenv("REDPANDA_BOOTSTRAP", "redpanda:9092")],
+            bootstrap_servers=[
+                os.getenv("REDPANDA_SERVER")
+                or os.getenv("REDPANDA_BOOTSTRAP")
+                or "redpanda:9092"
+            ],
             value_serializer=lambda v: json.dumps(v).encode("utf-8"),
             acks=1,
         )
@@ -35,16 +39,19 @@ class RedpandaGoldSink(BasePythonSink):
             print("No hay mensajes para escribir.")
             return
 
-        print(f"DEBUG: Intentando escribir {len(messages)} mensajes en Redpanda...")
-
+        failed = 0
         for msg in messages:
             try:
                 self.producer.send(self.topic, value=msg)
             except Exception as e:
+                failed += 1
                 print(f"ERROR enviando mensaje: {e}")
 
         self.producer.flush()
-        print("DEBUG: Flush completado con éxito.")
+        print(
+            f"Redpanda: {len(messages) - failed}/{len(messages)} mensajes enviados "
+            f"a '{self.topic}' ({failed} fallidos)."
+        )
 
     def close(self):
         if hasattr(self, "producer"):

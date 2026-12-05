@@ -10,6 +10,7 @@ from typing import Callable, Dict, List
 import boto3
 from datetime import datetime
 import json
+import os
 
 if "streaming_sink" not in globals():
     from mage_ai.data_preparation.decorators import streaming_sink
@@ -24,9 +25,9 @@ class BronzeNbaSink(BasePythonSink):
     def init_client(self):
         self.client = boto3.client(
             "s3",
-            aws_access_key_id="admin",
-            aws_secret_access_key="password123",
-            endpoint_url="http://minio:9000",
+            aws_access_key_id=os.getenv("MINIO_ROOT_USER", "admin"),
+            aws_secret_access_key=os.getenv("MINIO_ROOT_PASSWORD", "password123"),
+            endpoint_url=os.getenv("MINIO_ENDPOINT", "http://minio:9000"),
             region_name="us-east-1",
         )
         self.bucket = "bronze"

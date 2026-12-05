@@ -24,11 +24,8 @@ class NbaConnector(BaseConnector):
     def get_available_metrics(self) -> List[str]:
         return [
             "season_teams",
-            "season_teams_stats",
             "season_players",
-            "season_players_stats",
             "season_games",
-            "game_pbp",
         ]
 
     def fetch_data(
@@ -51,6 +48,11 @@ class NbaConnector(BaseConnector):
 
         Returns:
             Optional[Dict]: The JSON response from the API.
+
+        Raises:
+            ValueError: If the metric type is unsupported or a required
+                parameter is missing.
+            RuntimeError: If the API request returns no data.
         """
         if metric_type == "season_teams":
             if season is None:
@@ -88,11 +90,11 @@ class NbaConnector(BaseConnector):
                 season, league_id=self.league_id
             )
 
-        elif metric_type == "game_pbp":
-            # Note: PBP doesn't use Stats API usually, but if we were to support it here:
-            # It actually uses a different endpoint structure or CDN usually.
-            # But assuming we want to use the Stats API equivalent 'playbyplayv3'
-            pass
+        else:
+            raise ValueError(
+                f"Unsupported metric_type '{metric_type}'. "
+                f"Available metrics: {self.get_available_metrics()}"
+            )
 
         json_response = self.client.make_request(endpoint, params)
 
