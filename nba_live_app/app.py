@@ -1,21 +1,33 @@
 """
 NBA Live Commentary App (Gradio).
 
-This application consumes real-time game events from Kafka, interactions with the Groq API
-to generate "Andrés Montes" style commentary, and displays a live dashboard using Gradio.
+Consumes real-time game events from Kafka/Redpanda, uses the Groq API to generate
+"Andrés Montes" style commentary, and displays a broadcast-style live dashboard
+with live scoreboard, AI narration feed, and real-time play-by-play ticker.
 """
 
-import gradio as gr
-import html
 import json
-import threading
 import os
+import threading
 import time
 from collections import deque
 from datetime import datetime
-from kafka import KafkaConsumer
-from groq import Groq
 from typing import Any, Deque, Dict, List, Optional, Set, Tuple
+
+import gradio as gr
+from groq import Groq
+from kafka import KafkaConsumer
+
+from ui import (
+    CUSTOM_CSS,
+    format_period,
+    render_feed,
+    render_play_by_play,
+    render_scoreboard,
+    render_status_bar,
+)
+
+__all__ = ["render_feed"]
 
 REDPANDA_TOPIC = "nba_gold_events"
 REDPANDA_SERVER = os.getenv("REDPANDA_SERVER", "redpanda:9092")
@@ -25,9 +37,12 @@ MAX_PENDING_EVENTS = 200  # Bounded buffer per game (unwatched games can't leak 
 MAX_LLM_EVENTS = 15  # Most recent events fed to the LLM per narration
 MAX_HISTORY = 6  # Previous narrations kept as LLM context
 MAX_LOGS = 50  # Narrations kept per game for the feed
+MAX_PLAY_LOGS = 40  # Raw play-by-play entries kept per game
 KAFKA_RETRY_SECONDS = 5
 
 FALLBACK_COMMENTARY = "¡Daimiel, algo pasa en la centralita!"
+
+_GRADIO_MAJOR = int(str(getattr(gr, "__version__", "4.0.0")).split(".")[0])
 
 _groq_client: Optional[Groq] = None
 _groq_lock = threading.Lock()
@@ -61,33 +76,30 @@ class SharedState:
         self.game_list: Dict[str, str] = {}
         self.pending_events: Dict[str, Deque[Dict[str, Any]]] = {}
         self.visual_logs: Dict[str, List[Tuple[str, str, str, str]]] = {}
+        self.play_logs: Dict[str, List[Tuple[str, str, str, str]]] = {}
         self.current_scores: Dict[str, str] = {}
+        self.current_clock: Dict[str, Tuple[Any, str]] = {}
+        self.last_plays: Dict[str, str] = {}
         self.game_histories: Dict[str, List[str]] = {}
         self.narrating: Set[str] = set()
+        self.kafka_connected: bool = False
         self.lock = threading.Lock()
 
 
 state = SharedState()
 
 
-def get_montes_commentary(ai_input: str, game_history: List[str] = None) -> str:
+def get_montes_commentary(
+    ai_input: str, game_history: Optional[List[str]] = None
+) -> str:
     """
     Generates NBA commentary using Groq LLM in the style of Andrés Montes.
-
-    Args:
-        ai_input (str): The structured text describing the event.
-        game_history (List[str], optional): List of previous commentaries.
-
-    Returns:
-        str: Generated commentary (a fallback string if the LLM is unavailable).
     """
     client = get_groq_client()
     if client is None:
         return FALLBACK_COMMENTARY
 
-    messages = []
-
-    messages.append(
+    messages = [
         {
             "role": "system",
             "content": """
@@ -106,7 +118,7 @@ def get_montes_commentary(ai_input: str, game_history: List[str] = None) -> str:
         - Usa energía narrativa.
         """,
         }
-    )
+    ]
 
     if game_history:
         for past_comment in game_history[-MAX_HISTORY:]:
@@ -147,6 +159,8 @@ def kafka_worker() -> None:
                 value_deserializer=_decode_message,
                 auto_offset_reset="latest",
             )
+            with state.lock:
+                state.kafka_connected = True
             print(f"Kafka conectado a {REDPANDA_SERVER}", flush=True)
             for message in consumer:
                 ev = message.value
@@ -155,13 +169,29 @@ def kafka_worker() -> None:
                 g_id = ev.get("game_id")
                 if not g_id:
                     continue
+                score = str(ev.get("score_display") or "0-0")
+                period = ev.get("period")
+                clock = str(ev.get("clock") or "00:00")
+                desc = str(ev.get("description") or "").strip()
+                hora_sys = datetime.now().strftime("%H:%M:%S")
+                nba_clock = f"{format_period(period)} · {clock}"
+
                 with state.lock:
                     if g_id not in state.game_list:
                         state.game_list[g_id] = ev.get("game_name") or g_id
+                    state.current_scores[g_id] = score
+                    state.current_clock[g_id] = (period, clock)
+                    if desc:
+                        state.last_plays[g_id] = desc
+                        p_logs = state.play_logs.setdefault(g_id, [])
+                        p_logs.insert(0, (hora_sys, nba_clock, score, desc))
+                        del p_logs[MAX_PLAY_LOGS:]
                     state.pending_events.setdefault(
                         g_id, deque(maxlen=MAX_PENDING_EVENTS)
                     ).append(ev)
         except Exception as e:
+            with state.lock:
+                state.kafka_connected = False
             print(
                 f"Error Kafka: {e}. Reintentando en {KAFKA_RETRY_SECONDS}s...",
                 flush=True,
@@ -175,60 +205,35 @@ def kafka_worker() -> None:
         time.sleep(KAFKA_RETRY_SECONDS)
 
 
-threading.Thread(target=kafka_worker, daemon=True).start()
+def _snapshot_status(paused: bool) -> str:
+    with state.lock:
+        kafka_ok = state.kafka_connected
+        active_games = len(state.game_list)
+    groq_ok = bool(os.environ.get("GROQ_API_KEY"))
+    return render_status_bar(
+        kafka_connected=kafka_ok,
+        active_games=active_games,
+        groq_enabled=groq_ok,
+        paused=paused,
+    )
 
 
-def render_feed(
-    logs: List[Tuple[str, str, str, str]], game_name: str
-) -> str:
-    """
-    Builds the feed HTML for a list of narrations (all values are HTML-escaped).
-
-    Args:
-        logs: Entries of (system time, NBA clock, score, narration), newest first.
-        game_name: Display name of the game.
-
-    Returns:
-        str: HTML for the feed.
-    """
-    if not logs:
-        return (
-            "<div style='text-align:center; color:#8b949e;'>"
-            f"Esperando eventos de {html.escape(game_name)}...</div>"
-        )
-
-    out = "<div style='display: flex; flex-direction: column; gap: 15px;'>"
-    for h, n, sc, txt in logs[:12]:
-        out += f"""
-                <div class="commentary-card">
-                    <div class="header-meta">
-                        <span>[{html.escape(h)}] <b style="color:#ef4444; margin-left:10px;">{html.escape(n)}</b></span>
-                        <span style="color:#58a6ff; font-weight:bold;">{html.escape(sc)}</span>
-                    </div>
-                    <div style="color: #f0f6fc; font-size: 1.15em; line-height: 1.5;">{html.escape(txt)}</div>
-                </div>
-                """
-    out += "</div>"
-    return out
-
-
-def refresh_interface(game_id: Optional[str]) -> Tuple[str, str]:
+def refresh_interface(
+    game_id: Optional[str], paused: bool = False
+) -> Tuple[str, str, str, str]:
     """
     Updates the UI with the latest events for the selected game.
 
     The lock is only held to snapshot/update state, never while calling the LLM.
-    A per-game guard prevents overlapping calls from narrating the same events twice.
-
-    Args:
-        game_id (Optional[str]): Id of the game selected in the dropdown.
-
-    Returns:
-        Tuple[str, str]: (Scoreboard Markdown, Feed HTML)
     """
+    status_html = _snapshot_status(paused=paused)
+
     if not game_id:
         return (
-            "## ESPERANDO PARTIDO",
-            "<div style='text-align:center;'>Selecciona un partido...</div>",
+            status_html,
+            render_scoreboard("ESPERANDO PARTIDO", is_live=False),
+            "<div class='ps-empty-card'>Selecciona un partido en el desplegable superior para comenzar la retransmisión.</div>",
+            "<div class='ps-empty-card'>Esperando partido seleccionado...</div>",
         )
 
     events: List[Dict[str, Any]] = []
@@ -236,7 +241,7 @@ def refresh_interface(game_id: Optional[str]) -> Tuple[str, str]:
 
     with state.lock:
         game_name = state.game_list.get(game_id, game_id)
-        if game_id not in state.narrating:
+        if not paused and game_id not in state.narrating:
             queue = state.pending_events.get(game_id)
             if queue:
                 events = list(queue)
@@ -256,11 +261,14 @@ def refresh_interface(game_id: Optional[str]) -> Tuple[str, str]:
 
             last_ev = events[-1]
             score = str(last_ev.get("score_display") or "0-0")
+            period = last_ev.get("period")
+            clock = str(last_ev.get("clock") or "00:00")
             hora_sys = datetime.now().strftime("%H:%M:%S")
-            nba_clock = f"Q{last_ev.get('period')} - {last_ev.get('clock')}"
+            nba_clock = f"{format_period(period)} · {clock}"
 
             with state.lock:
                 state.current_scores[game_id] = score
+                state.current_clock[game_id] = (period, clock)
                 if narration is not None:
                     game_history = state.game_histories.setdefault(game_id, [])
                     game_history.append(narration)
@@ -275,79 +283,135 @@ def refresh_interface(game_id: Optional[str]) -> Tuple[str, str]:
 
     with state.lock:
         score = state.current_scores.get(game_id, "CONECTANDO...")
+        period, clock = state.current_clock.get(game_id, (None, None))
+        last_play = state.last_plays.get(game_id)
         logs = list(state.visual_logs.get(game_id, []))
+        plays = list(state.play_logs.get(game_id, []))
+        is_live = game_id in state.current_scores and not paused
 
-    return f"## {html.escape(score)}", render_feed(logs, game_name)
+    return (
+        _snapshot_status(paused=paused),
+        render_scoreboard(
+            score_display=score,
+            period=period,
+            clock=clock,
+            last_play=last_play,
+            is_live=is_live,
+        ),
+        render_feed(logs, game_name),
+        render_play_by_play(plays, game_name),
+    )
+
+
+def clear_game_feed(
+    game_id: Optional[str], paused: bool = False
+) -> Tuple[str, str, str, str]:
+    """Clears the rendered commentary and play-by-play history for the active game."""
+    if game_id:
+        with state.lock:
+            state.visual_logs.pop(game_id, None)
+            state.play_logs.pop(game_id, None)
+    return refresh_interface(game_id, paused=paused)
 
 
 def update_dropdown(current: Optional[str] = None) -> Any:
     """
     Refreshes the dropdown choices as (name, game_id) tuples, keeping the current value.
-
-    Args:
-        current (Optional[str]): Currently selected game id.
-
-    Returns:
-        Any: Gradio update for the dropdown.
     """
     with state.lock:
         choices = [(name, gid) for gid, name in state.game_list.items()]
     return gr.update(choices=choices, value=current)
 
 
-custom_css = """
-.container { background-color: #0b0e14; padding: 20px; }
-.score-box { 
-    background: linear-gradient(135deg, #1e293b 0%, #000000 100%);
-    border: 2px solid #3b82f6;
-    color: #3b82f6 !important;
-    font-family: 'Courier New', monospace;
-    font-size: 1.8em !important;
-    text-align: center;
-}
-.commentary-card {
-    background: #161b22;
-    border-left: 5px solid #ef4444;
-    padding: 18px;
-    border-radius: 4px;
-}
-.header-meta { 
-    color: #8b949e; 
-    font-family: monospace; 
-    font-size: 0.9em; 
-    border-bottom: 1px solid #30363d;
-    margin-bottom: 10px;
-    padding-bottom: 5px;
-    display: flex;
-    justify-content: space-between;
-}
-"""
+def build_demo() -> gr.Blocks:
+    """Constructs the Gradio Blocks application."""
+    blocks_kwargs: Dict[str, Any] = {"title": "NBA AI Live · PlaySynapse"}
+    if _GRADIO_MAJOR < 6:
+        blocks_kwargs["css"] = CUSTOM_CSS
 
-with gr.Blocks(css=custom_css) as demo:
-    with gr.Column(elem_classes="container"):
-        gr.Markdown("# 🏀 **NBA AI LIVE: EL CLUB DE LOS JUGONES**")
-
-        with gr.Row():
-            game_selector = gr.Dropdown(choices=[], label="Sintonizar Partido")
-            scoreboard = gr.Markdown(
-                value="## ESPERANDO PARTIDO", elem_classes="score-box"
+    with gr.Blocks(**blocks_kwargs) as demo:
+        with gr.Column(elem_classes="ps-live-shell"):
+            gr.HTML(
+                """
+                <div class="ps-live-header">
+                    <h1 class="ps-live-title">🏀 NBA AI LIVE · EL CLUB DE LOS JUGONES</h1>
+                    <p class="ps-live-sub">Retransmisión en directo sobre Redpanda Streaming &amp; Narración Generativa Groq</p>
+                </div>
+                """
             )
 
-        gr.HTML("<hr style='border: 0.5px solid #333; margin: 20px 0;'>")
-        feed = gr.HTML()
+            status_bar = gr.HTML(value=_snapshot_status(paused=False))
 
-        dropdown_timer = gr.Timer(3.0)
-        auto_refresh = gr.Timer(5.0)
+            with gr.Row():
+                game_selector = gr.Dropdown(
+                    choices=[],
+                    label="Sintonizar Partido",
+                    scale=4,
+                )
+                pause_toggle = gr.Checkbox(
+                    label="⏸️ Pausar",
+                    value=False,
+                    scale=1,
+                )
+                refresh_btn = gr.Button(
+                    "🔄 Actualizar", variant="secondary", scale=1
+                )
+                clear_btn = gr.Button(
+                    "🗑️ Limpiar", variant="secondary", scale=1
+                )
 
-        game_selector.change(
-            refresh_interface, inputs=[game_selector], outputs=[scoreboard, feed]
-        )
+            scoreboard = gr.HTML(
+                value=render_scoreboard("ESPERANDO PARTIDO", is_live=False)
+            )
 
-        dropdown_timer.tick(
-            update_dropdown, inputs=[game_selector], outputs=[game_selector]
-        )
-        auto_refresh.tick(
-            refresh_interface, inputs=[game_selector], outputs=[scoreboard, feed]
-        )
+            with gr.Row():
+                with gr.Column(scale=7):
+                    gr.Markdown("### 🎙️ Narración en Directo")
+                    feed = gr.HTML(
+                        value="<div class='ps-empty-card'>Selecciona un partido en el desplegable superior para comenzar la retransmisión.</div>"
+                    )
+                with gr.Column(scale=4):
+                    gr.Markdown("### ⚡ Play-by-Play")
+                    pbp_feed = gr.HTML(
+                        value="<div class='ps-empty-card'>Esperando partido seleccionado...</div>"
+                    )
 
-demo.launch(server_name="0.0.0.0", server_port=7860)
+            dropdown_timer = gr.Timer(3.0)
+            auto_refresh = gr.Timer(5.0)
+
+            outputs = [status_bar, scoreboard, feed, pbp_feed]
+            inputs = [game_selector, pause_toggle]
+
+            game_selector.change(
+                refresh_interface, inputs=inputs, outputs=outputs
+            )
+            pause_toggle.change(
+                refresh_interface, inputs=inputs, outputs=outputs
+            )
+            refresh_btn.click(
+                refresh_interface, inputs=inputs, outputs=outputs
+            )
+            clear_btn.click(
+                clear_game_feed, inputs=inputs, outputs=outputs
+            )
+
+            dropdown_timer.tick(
+                update_dropdown, inputs=[game_selector], outputs=[game_selector]
+            )
+            auto_refresh.tick(
+                refresh_interface, inputs=inputs, outputs=outputs
+            )
+
+    return demo
+
+
+if __name__ == "__main__":
+    threading.Thread(target=kafka_worker, daemon=True).start()
+    demo = build_demo()
+    launch_kwargs: Dict[str, Any] = {
+        "server_name": "0.0.0.0",
+        "server_port": 7860,
+    }
+    if _GRADIO_MAJOR >= 6:
+        launch_kwargs["css"] = CUSTOM_CSS
+    demo.launch(**launch_kwargs)
