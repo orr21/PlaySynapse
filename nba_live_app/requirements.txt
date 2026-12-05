@@ -1,8 +1,7 @@
-gradio==4.44.1
-huggingface-hub==0.25.2
-kafka-python==2.2.15
-groq==0.37.1
-# gradio 4.x breaks with newer FastAPI/Starlette/Pydantic: keep these pinned
-fastapi==0.112.4
-starlette==0.38.6
-pydantic==2.10.6
+gradio==6.33.0
+kafka-python==3.0.13
+groq==1.7.0
+# kafka-python raises UnsupportedCodecError on compressed batches without these
+python-snappy==0.7.3
+zstandard==0.26.0
+lz4==4.4.5
