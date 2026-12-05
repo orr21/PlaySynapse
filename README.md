@@ -24,7 +24,7 @@ The solution is built on a **containerised Lakehouse architecture**. For histori
 
 - **Real-Time Simulation**: Replay historical matches synchronised event by event.
 - **Low-Latency Streaming**: Event-driven architecture using Redpanda (Kafka-compatible).
-- **Data Lakehouse**: Scalable storage on MinIO (S3-compatible) in Delta Lake format.
+- **Data Lakehouse**: Scalable storage on SeaweedFS (S3-compatible) in Delta Lake format.
 - **Automated Narration**: Live AI commentator powered by Groq (Llama 3).
 - **Modern Orchestration**: Data pipelines managed with Mage.ai.
 - **Interactive Visualisation**: Analytical dashboard (Streamlit) and live narration app (Gradio).
@@ -42,7 +42,7 @@ graph TD
     E -->|Narrative Generation| F[Groq LLM]
 
     G[NBA API] -->|Batch Pipeline| H{Mage: Batch ETL}
-    H -->|Write Delta Tables| I[(MinIO: Bronze/Silver/Gold)]
+    H -->|Write Delta Tables| I[(SeaweedFS: Bronze/Silver/Gold)]
     I -->|Query| J[NBA Dashboard]
 ```
 
@@ -68,7 +68,8 @@ Clone the repository and set up your environment variables:
 
 ```bash
 cp .env.example .env
-# Edit .env and add your GROQ_API_KEY
+# Edit .env: set your GROQ_API_KEY and choose S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY
+# (the credentials of the SeaweedFS S3 gateway; there are no defaults)
 ```
 
 ### 2. Deploy
@@ -81,9 +82,13 @@ Available services once running:
 
 - **Mage (Orchestrator):** `http://localhost:6789`
 - **Redpanda Console:** `http://localhost:8080`
-- **MinIO Console:** `http://localhost:9001`
+- **SeaweedFS S3 API:** `http://localhost:8333` (use the credentials from `.env`)
+- **SeaweedFS Filer UI** (browse buckets and objects): `http://localhost:8888`
+- **SeaweedFS Master UI** (cluster and volume status): `http://localhost:9333`
 - **NBA Live App:** `http://localhost:7860`
 - **NBA Dashboard:** `http://localhost:8501`
+
+> **Why SeaweedFS?** MinIO stopped publishing its container images, so the lake runs on SeaweedFS, a multi-arch (amd64/arm64) S3-compatible store that works on any machine. The `bronze`, `silver` and `gold` buckets are created automatically on startup.
 
 ### 3. Run
 
@@ -106,7 +111,7 @@ Available services once running:
 | **Language**       | Python 🐍             | Core logic                     |
 | **Orchestration**  | Mage.ai 🧙            | Batch & Streaming pipelines    |
 | **Streaming**      | Redpanda 🐼           | Event broker (Kafka API)       |
-| **Storage**        | MinIO 🪣              | Data Lake (S3 API)             |
+| **Storage**        | SeaweedFS 🪣          | Data Lake (S3 API)             |
 | **Format**         | Delta Lake 🔺         | ACID tables                    |
 | **Frontend**       | Streamlit & Gradio 🎨 | Analytics UI & Live app        |
 | **GenAI**          | Groq (Llama 3) ⚡     | Text generation                |

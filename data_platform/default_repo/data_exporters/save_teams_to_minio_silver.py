@@ -1,12 +1,13 @@
 """
 Data Exporter: save_teams_to_minio_silver.
 
-Saves cleaned Team data to MinIO (Silver Layer) using Delta Lake.
+Saves cleaned Team data to S3 storage (Silver Layer) using Delta Lake.
 Partitions by season and replaces only the seasons present in the input.
 """
 
-import os
 import polars as pl
+
+from default_repo.utils.pbp import s3_storage_options
 
 if "data_exporter" not in globals():
     from mage_ai.data_preparation.decorators import data_exporter
@@ -24,14 +25,7 @@ def export_teams_to_delta_silver(df, **kwargs):
 
     predicate = " OR ".join([f"season = '{s}'" for s in seasons])
 
-    storage_options = {
-        "AWS_ENDPOINT_URL": os.getenv("MINIO_ENDPOINT", "http://minio:9000"),
-        "AWS_ACCESS_KEY_ID": os.getenv("MINIO_ROOT_USER", "admin"),
-        "AWS_SECRET_ACCESS_KEY": os.getenv("MINIO_ROOT_PASSWORD", "password123"),
-        "AWS_REGION": "us-east-1",
-        "AWS_ALLOW_HTTP": "true",
-        "AWS_S3_ALLOW_UNSAFE_RENAME": "true",
-    }
+    storage_options = s3_storage_options()
 
     delta_write_options = {
         "partition_by": ["season"],
@@ -50,6 +44,6 @@ def export_teams_to_delta_silver(df, **kwargs):
     except Exception as e:
         if "partition" in str(e).lower():
             print(
-                "⚠️ Error de partición. Si antes particionabas por year/month, debes borrar s3://silver/nba/teams/ en MinIO para cambiar el esquema a 'season'."
+                "⚠️ Error de partición. Si antes particionabas por year/month, debes borrar s3://silver/nba/teams/ en el almacenamiento S3 para cambiar el esquema a 'season'."
             )
         raise e

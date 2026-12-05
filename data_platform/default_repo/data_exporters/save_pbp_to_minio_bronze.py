@@ -1,7 +1,7 @@
 """
 Data Exporter: save_pbp_to_minio_bronze.
 
-Saves raw Play-by-Play data to MinIO (Bronze Layer).
+Saves raw Play-by-Play data to S3 storage (Bronze Layer).
 Uses dynamic partitioning based on game date and ID.
 """
 
@@ -16,7 +16,7 @@ if "data_exporter" not in globals():
 @data_exporter
 def export_to_bronze(df: pl.DataFrame, **kwargs) -> None:
     """
-    Exports PBP DataFrame to MinIO Bronze bucket.
+    Exports PBP DataFrame to the Bronze bucket.
 
     Args:
         df (pl.DataFrame): Data containing raw JSON content.

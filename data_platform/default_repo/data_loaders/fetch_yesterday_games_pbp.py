@@ -9,7 +9,6 @@ import polars as pl
 import requests
 import json
 from datetime import date, timedelta
-import os
 import time
 from typing import Any, Dict, List
 
@@ -30,15 +29,6 @@ def load_pbp_data(schedule_df: pl.DataFrame, *args, **kwargs) -> pl.DataFrame:
     Returns:
         pl.DataFrame: Raw PBP data in JSON format.
     """
-
-    storage_options = {
-        "AWS_ENDPOINT_URL": os.getenv("MINIO_ENDPOINT", "http://minio:9000"),
-        "AWS_ACCESS_KEY_ID": os.getenv("MINIO_ROOT_USER", "admin"),
-        "AWS_SECRET_ACCESS_KEY": os.getenv("MINIO_ROOT_PASSWORD", "password123"),
-        "AWS_REGION": "us-east-1",
-        "AWS_ALLOW_HTTP": "true",
-        "AWS_S3_ALLOW_UNSAFE_RENAME": "true",
-    }
 
     if schedule_df is None or schedule_df.height == 0 or "gamedate" not in schedule_df.columns:
         print("📭 Empty schedule (fetch failed or no data); nothing to download.")

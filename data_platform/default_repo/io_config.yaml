@@ -5,5 +5,5 @@ default:
   # AWS
   AWS_ACCESS_KEY_ID: "{{ env_var('AWS_ACCESS_KEY_ID') }}"
   AWS_SECRET_ACCESS_KEY: "{{ env_var('AWS_SECRET_ACCESS_KEY') }}"
-  AWS_ENDPOINT: http://minio:9000
+  AWS_ENDPOINT: "{{ env_var('S3_ENDPOINT', 'http://seaweedfs:8333') }}"
   AWS_REGION: us-east-1

@@ -1,16 +1,16 @@
 """
 Data Exporter: save_players_to_minio_bronze.
 
-Saves raw Player data to MinIO (Bronze Layer).
+Saves raw Player data to S3 storage (Bronze Layer).
 Partitions by ingestion date.
 """
 
-import boto3
 import json
-import os
 import polars as pl
 from datetime import datetime
 from typing import Any, Dict, List
+
+from default_repo.utils.pbp import make_s3_client
 
 if "data_exporter" not in globals():
     from mage_ai.data_preparation.decorators import data_exporter
@@ -19,18 +19,12 @@ if "data_exporter" not in globals():
 @data_exporter
 def export_to_bronze(df: pl.DataFrame, **kwargs) -> None:
     """
-    Exports Player DataFrame to MinIO Bronze bucket.
+    Exports Player DataFrame to the Bronze bucket.
 
     Args:
         df (pl.DataFrame): Raw player data.
     """
-    s3_client = boto3.client(
-        "s3",
-        endpoint_url=os.getenv("MINIO_ENDPOINT", "http://minio:9000"),
-        aws_access_key_id=os.getenv("MINIO_ROOT_USER", "admin"),
-        aws_secret_access_key=os.getenv("MINIO_ROOT_PASSWORD", "password123"),
-        region_name="us-east-1",
-    )
+    s3_client = make_s3_client()
 
     records = df.to_dicts()
 

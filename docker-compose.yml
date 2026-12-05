@@ -9,45 +9,62 @@ services:
       - ./data_platform:/home/src
     env_file: .env
     environment:
-      - AWS_ACCESS_KEY_ID=${MINIO_ROOT_USER}
-      - AWS_SECRET_ACCESS_KEY=${MINIO_ROOT_PASSWORD}
+      - AWS_ACCESS_KEY_ID=${S3_ACCESS_KEY_ID}
+      - AWS_SECRET_ACCESS_KEY=${S3_SECRET_ACCESS_KEY}
     ports:
       - "6789:6789"
     depends_on:
       redpanda:
         condition: service_healthy
-      minio_init:
+      seaweedfs_init:
         condition: service_completed_successfully
     extra_hosts:
       - "host.docker.internal:host-gateway"
 
-  # 2. STORAGE (Data Lake)
-  minio:
-    image: orr03/minio-tfm:v1
-    container_name: minio
+  # 2. STORAGE (Data Lake - SeaweedFS, S3-compatible)
+  # Single-node `weed server` with the embedded S3 gateway on :8333.
+  # The S3 admin identity comes from AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY
+  # (SeaweedFS reads them natively), which we map from the vendor-neutral
+  # S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY variables of .env.
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.56
+    container_name: seaweedfs
+    command: server -ip=seaweedfs -ip.bind=0.0.0.0 -s3 -s3.port=8333
+    environment:
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:?Set S3_ACCESS_KEY_ID in .env}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:?Set S3_SECRET_ACCESS_KEY in .env}
     ports:
-      - "9000:9000"
-      - "9001:9001"
-    env_file: .env
-    command: server /data --console-address ":9001"
+      - "8333:8333"   # S3 API
+      - "9333:9333"   # Master UI (cluster / volumes status)
+      - "8888:8888"   # Filer UI (browse buckets and objects)
     volumes:
-      - minio_data:/data
+      - seaweedfs_data:/data
+    healthcheck:
+      # Healthy once the master is up, a volume server has registered and the S3 gateway answers
+      test: ["CMD-SHELL", "wget -qO- http://localhost:9333/dir/status | grep -q '\"DataNodes\"' && wget -q --spider http://localhost:8333/healthz"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
 
-  minio_init:
-    # Reuses the MinIO server image, which ships the mc client (minio/mc was removed from Docker Hub)
-    image: orr03/minio-tfm:v1
+  seaweedfs_init:
+    # Same image: `weed shell` creates the buckets. Idempotent, exits 0 when done.
+    image: chrislusf/seaweedfs:4.56
     depends_on:
-      minio:
-        condition: service_started
-    env_file: .env
-    entrypoint: >
-      /bin/sh -c "
-      until (/usr/bin/mc alias set myminio http://minio:9000 ${MINIO_ROOT_USER} ${MINIO_ROOT_PASSWORD}) do echo 'Waiting for MinIO...' && sleep 1; done;
-      /usr/bin/mc mb --ignore-existing myminio/bronze;
-      /usr/bin/mc mb --ignore-existing myminio/silver;
-      /usr/bin/mc mb --ignore-existing myminio/gold;
-      exit 0;
-      "
+      seaweedfs:
+        condition: service_healthy
+    restart: "no"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        for b in bronze silver gold; do
+          until printf 'lock\ns3.bucket.create -name %s\nunlock\n' "$$b" | weed shell -master=seaweedfs:9333 -filer=seaweedfs:8888 2>&1 | tee /tmp/out | grep -q -i -E 'created|exist'; do
+            echo "Waiting for SeaweedFS to create bucket $$b..."; cat /tmp/out; sleep 2
+          done
+          echo "Bucket $$b ready"
+        done
+        exit 0
 
   # 3. STREAMING ENGINE (Redpanda - Kafka Compatible)
   redpanda:
@@ -114,11 +131,11 @@ services:
       - "8501:8501"
     env_file: .env
     environment:
-      - MINIO_ENDPOINT=http://minio:9000
+      - S3_ENDPOINT=http://seaweedfs:8333
     depends_on:
-      minio:
-        condition: service_started
+      seaweedfs:
+        condition: service_healthy
 
 volumes:
-  minio_data:
+  seaweedfs_data:
   redpanda_data:

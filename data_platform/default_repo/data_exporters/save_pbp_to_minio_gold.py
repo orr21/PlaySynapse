@@ -7,7 +7,7 @@ Replaces existing records of the incoming games atomically (replaceWhere).
 
 import polars as pl
 
-from default_repo.utils.pbp import minio_storage_options, write_gold
+from default_repo.utils.pbp import s3_storage_options, write_gold
 
 if "data_exporter" not in globals():
     from mage_ai.data_preparation.decorators import data_exporter
@@ -25,6 +25,6 @@ def export_to_delta(df: pl.DataFrame, **kwargs) -> None:
     Args:
         df (pl.DataFrame): PBP data to export.
     """
-    ids_list_str = write_gold(df, storage_options=minio_storage_options())
+    ids_list_str = write_gold(df, storage_options=s3_storage_options())
     if ids_list_str is not None:
         print(f"✅ PBP Gold updated (atomic replaceWhere) for games: {ids_list_str}")

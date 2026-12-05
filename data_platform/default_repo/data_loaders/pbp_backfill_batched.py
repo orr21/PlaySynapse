@@ -38,7 +38,7 @@ from default_repo.utils.pbp import (
     existing_gold_game_ids,
     fetch_player_names,
     make_s3_client,
-    minio_storage_options,
+    s3_storage_options,
     parse_pbp_game,
     put_bronze,
     write_gold,
@@ -282,7 +282,7 @@ def backfill_pbp_batched(df_games: pl.DataFrame, *args, **kwargs) -> pl.DataFram
     ).to_dicts()
     total = len(games)
 
-    storage_options = minio_storage_options()
+    storage_options = s3_storage_options()
     manifest: List[Dict[str, Any]] = []
 
     if cfg["skip_existing"] and total:

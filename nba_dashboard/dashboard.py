@@ -1,7 +1,7 @@
 """
 NBA Gold Analytics Dashboard (Streamlit).
 
-Visualizes data from the Gold layer (Delta Lake/MinIO) with season/day/game/team/player
+Visualizes data from the Gold layer (Delta Lake on S3 storage) with season/day/game/team/player
 filtering, Season Averages vs Game Performances views, KPI summary cards, overlaid
 multi-player radar comparisons, scoring-efficiency visuals, and team breakdowns.
 """
@@ -181,12 +181,23 @@ CACHE_TTL = 3600
 
 def get_storage_options() -> Dict[str, str]:
     """
-    Builds the MinIO (S3-compatible) storage options from the environment.
+    Builds the S3 (SeaweedFS) storage options from the environment.
+
+    Credentials are mandatory (S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY, see
+    .env.example); the endpoint defaults to the compose service.
     """
+    try:
+        access_key = os.environ["S3_ACCESS_KEY_ID"]
+        secret_key = os.environ["S3_SECRET_ACCESS_KEY"]
+    except KeyError as missing:
+        raise RuntimeError(
+            f"Environment variable {missing.args[0]} is not set. "
+            "Define it in .env (see .env.example)."
+        ) from None
     return {
-        "AWS_ENDPOINT_URL": os.getenv("MINIO_ENDPOINT", "http://minio:9000"),
-        "AWS_ACCESS_KEY_ID": os.getenv("MINIO_ROOT_USER", "admin"),
-        "AWS_SECRET_ACCESS_KEY": os.getenv("MINIO_ROOT_PASSWORD", "password123"),
+        "AWS_ENDPOINT_URL": os.getenv("S3_ENDPOINT", "http://seaweedfs:8333"),
+        "AWS_ACCESS_KEY_ID": access_key,
+        "AWS_SECRET_ACCESS_KEY": secret_key,
         "AWS_REGION": "us-east-1",
         "AWS_ALLOW_HTTP": "true",
     }

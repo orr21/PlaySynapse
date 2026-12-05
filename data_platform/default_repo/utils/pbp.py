@@ -32,27 +32,45 @@ _DERIVED_COLUMNS = {"game_id", "season", "action_timestamp", "year", "month", "d
 # --------------------------------------------------------------------------
 # Connection helpers
 # --------------------------------------------------------------------------
-def minio_storage_options() -> Dict[str, str]:
-    """Delta Lake storage options for MinIO (from the usual env vars)."""
+def _require_env(name: str) -> str:
+    """Read a mandatory environment variable, failing with a clear message."""
+    value = os.environ.get(name)
+    if not value:
+        raise RuntimeError(
+            f"Environment variable {name} is not set. Define it in .env "
+            "(see .env.example)."
+        )
+    return value
+
+
+def s3_storage_options() -> Dict[str, str]:
+    """
+    Delta Lake storage options for the S3-compatible object store (SeaweedFS).
+
+    Credentials come from S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY (no defaults);
+    the endpoint from S3_ENDPOINT (defaults to the compose service).
+    """
     return {
-        "AWS_ENDPOINT_URL": os.getenv("MINIO_ENDPOINT", "http://minio:9000"),
-        "AWS_ACCESS_KEY_ID": os.getenv("MINIO_ROOT_USER", "admin"),
-        "AWS_SECRET_ACCESS_KEY": os.getenv("MINIO_ROOT_PASSWORD", "password123"),
+        "AWS_ENDPOINT_URL": os.getenv("S3_ENDPOINT", "http://seaweedfs:8333"),
+        "AWS_ACCESS_KEY_ID": _require_env("S3_ACCESS_KEY_ID"),
+        "AWS_SECRET_ACCESS_KEY": _require_env("S3_SECRET_ACCESS_KEY"),
         "AWS_REGION": "us-east-1",
         "AWS_ALLOW_HTTP": "true",
-        "AWS_S3_ALLOW_UNSAFE_RENAME": "true",
+        # Safe concurrent commits: SeaweedFS honours `If-None-Match: *` atomically,
+        # so delta-rs does not need the unsafe rename fallback.
+        "AWS_CONDITIONAL_PUT": "etag",
     }
 
 
 def make_s3_client():
-    """boto3 client for MinIO (imported lazily so this module stays light)."""
+    """boto3 client for the S3-compatible store (imported lazily so this module stays light)."""
     import boto3
 
     return boto3.client(
         "s3",
-        endpoint_url=os.getenv("MINIO_ENDPOINT", "http://minio:9000"),
-        aws_access_key_id=os.getenv("MINIO_ROOT_USER", "admin"),
-        aws_secret_access_key=os.getenv("MINIO_ROOT_PASSWORD", "password123"),
+        endpoint_url=os.getenv("S3_ENDPOINT", "http://seaweedfs:8333"),
+        aws_access_key_id=_require_env("S3_ACCESS_KEY_ID"),
+        aws_secret_access_key=_require_env("S3_SECRET_ACCESS_KEY"),
         region_name="us-east-1",
     )
 
