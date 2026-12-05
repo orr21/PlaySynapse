@@ -57,7 +57,7 @@ graph TD
 ## 💻 Prerequisites
 
 - **Docker** and **Docker Compose**.
-- **Python 3.9+** (optional, for local scripts).
+- **Python 3.13** (optional, for local scripts).
 - **Groq API Key** (required for AI narration).
 
 ## 🚀 Quick Start
