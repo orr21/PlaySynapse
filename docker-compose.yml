@@ -14,8 +14,10 @@ services:
     ports:
       - "6789:6789"
     depends_on:
-      - redpanda
-      - minio_init
+      redpanda:
+        condition: service_healthy
+      minio_init:
+        condition: service_completed_successfully
     extra_hosts:
       - "host.docker.internal:host-gateway"
 
@@ -34,7 +36,8 @@ services:
   minio_init:
     image: minio/mc
     depends_on:
-      - minio
+      minio:
+        condition: service_started
     env_file: .env
     entrypoint: >
       /bin/sh -c "
@@ -47,7 +50,7 @@ services:
 
   # 3. STREAMING ENGINE (Redpanda - Kafka Compatible)
   redpanda:
-    image: docker.redpanda.com/redpandadata/redpanda:latest
+    image: docker.redpanda.com/redpandadata/redpanda:v24.3.18
     container_name: redpanda
     command:
       - redpanda start
@@ -64,19 +67,26 @@ services:
       - "8081:8081"
       - "8082:8082"
       - "9644:9644"
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
     volumes:
       - redpanda_data:/var/lib/redpanda/data
 
   # 4. STREAMING UI
   redpanda-console:
-    image: docker.redpanda.com/redpandadata/console:latest
+    image: docker.redpanda.com/redpandadata/console:v2.8.5
     container_name: redpanda_console
     ports:
       - "8080:8080"
     environment:
       KAFKA_BROKERS: redpanda:9092
     depends_on:
-      - redpanda
+      redpanda:
+        condition: service_healthy
 
   # 5. NBA LIVE APP (Gradio)
   nba_live_app:
@@ -90,7 +100,8 @@ services:
     environment:
       - REDPANDA_SERVER=redpanda:9092
     depends_on:
-      - redpanda
+      redpanda:
+        condition: service_healthy
 
   # 6. NBA DASHBOARD (Streamlit)
   nba_dashboard:
@@ -104,7 +115,8 @@ services:
     environment:
       - MINIO_ENDPOINT=http://minio:9000
     depends_on:
-      - minio
+      minio:
+        condition: service_started
 
 volumes:
   minio_data:
