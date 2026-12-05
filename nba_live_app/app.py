@@ -323,7 +323,7 @@ custom_css = """
 }
 """
 
-with gr.Blocks(css=custom_css) as demo:
+with gr.Blocks() as demo:
     with gr.Column(elem_classes="container"):
         gr.Markdown("# 🏀 **NBA AI LIVE: EL CLUB DE LOS JUGONES**")
 
@@ -350,4 +350,4 @@ with gr.Blocks(css=custom_css) as demo:
             refresh_interface, inputs=[game_selector], outputs=[scoreboard, feed]
         )
 
-demo.launch(server_name="0.0.0.0", server_port=7860)
+demo.launch(server_name="0.0.0.0", server_port=7860, css=custom_css)
