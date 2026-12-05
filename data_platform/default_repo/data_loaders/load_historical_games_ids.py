@@ -14,16 +14,33 @@ if "data_loader" not in globals():
     from mage_ai.data_preparation.decorators import data_loader
 
 
+DEFAULT_SEASONS = ["2024-25", "2025-26"]
+
+
+def _parse_seasons(value: Any) -> List[str]:
+    """Accepts a list or a comma-separated string; falls back to the default."""
+    if not value:
+        return list(DEFAULT_SEASONS)
+    if isinstance(value, str):
+        value = value.split(",")
+    seasons = [str(s).strip() for s in value if str(s).strip()]
+    return seasons or list(DEFAULT_SEASONS)
+
+
 @data_loader
 def load_all_ids(*args, **kwargs) -> pl.DataFrame:
     """
     Fetches game IDs for historical seasons.
 
+    Pipeline kwargs:
+        seasons: list (or comma-separated string) of season labels such as
+            "2024-25". Defaults to DEFAULT_SEASONS.
+
     Returns:
         pl.DataFrame: DataFrame with unique GAME_IDs.
     """
     connector = NbaConnector()
-    seasons = ["2024-25", "2025-26"]
+    seasons = _parse_seasons(kwargs.get("seasons"))
     all_dfs = []
 
     for season in seasons:
@@ -39,4 +56,4 @@ def load_all_ids(*args, **kwargs) -> pl.DataFrame:
         all_dfs.append(df_clean)
         time.sleep(1)
 
-    return pl.concat(all_dfs).unique(subset=["GAME_ID"])
+    return pl.concat(all_dfs).unique(subset=["GAME_ID"], maintain_order=True)
