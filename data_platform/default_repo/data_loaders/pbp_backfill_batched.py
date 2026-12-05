@@ -35,6 +35,7 @@ from default_repo.utils.pbp import (
     SILVER_URI,
     aggregate_gold,
     existing_gold_game_ids,
+    fetch_player_names,
     make_s3_client,
     minio_storage_options,
     parse_pbp_game,
@@ -232,7 +233,7 @@ def _process_batch(
             ok_ids = []
         else:
             try:
-                gold = aggregate_gold(silver)
+                gold = aggregate_gold(silver, cfg.get("player_names"))
             except Exception as exc:  # noqa: BLE001
                 for gid in ok_ids:
                     fail(gid, "parse_failed", f"gold aggregate: {type(exc).__name__}: {exc}")
@@ -310,6 +311,10 @@ def backfill_pbp_batched(df_games: pl.DataFrame, *args, **kwargs) -> pl.DataFram
         f"🏀 Backfill: {len(games)} partidos en lotes de {cfg['batch_size']} "
         f"({cfg['max_workers']} hilos)."
     )
+
+    # Player-name dimension: fetched once per run; None means Gold falls back
+    # to the PBP names (never fails the run).
+    cfg["player_names"] = fetch_player_names() if games else None
 
     session = build_session(cfg["max_workers"])
     s3_client = make_s3_client()

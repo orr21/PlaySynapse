@@ -26,6 +26,7 @@ class NbaConnector(BaseConnector):
             "season_teams",
             "season_players",
             "season_games",
+            "all_players",
         ]
 
     def fetch_data(
@@ -87,6 +88,14 @@ class NbaConnector(BaseConnector):
                 raise ValueError("Season is required for 'season_games'")
             endpoint = "leaguegamelog"
             params = ParameterBuilder.build_game_log_params(
+                season, league_id=self.league_id
+            )
+
+        elif metric_type == "all_players":
+            if season is None:
+                raise ValueError("Season is required for 'all_players'")
+            endpoint = "commonallplayers"
+            params = ParameterBuilder.build_all_players_params(
                 season, league_id=self.league_id
             )
 

@@ -14,7 +14,7 @@ Shared by the daily and the historical-backfill pipelines:
 
 import json
 import os
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Dict, Iterable, Optional
 
 import polars as pl
@@ -167,10 +167,67 @@ def parse_pbp_games(
 
 
 # --------------------------------------------------------------------------
+# Player names (dimension)
+# --------------------------------------------------------------------------
+def current_season_label(today: Optional[date] = None) -> str:
+    """NBA season label for a date (e.g. 2024-10-22 -> "2024-25")."""
+    today = today or date.today()
+    start = today.year if today.month >= 7 else today.year - 1
+    return f"{start}-{str(start + 1)[-2:]}"
+
+
+def fetch_player_names(season: Optional[str] = None) -> Optional[pl.DataFrame]:
+    """
+    Player-name dimension from stats.nba.com ``commonallplayers`` (one request
+    returns every player ever).
+
+    The CDN play-by-play ``playerName`` is only the family name, so Gold joins
+    this dimension on ``personid`` to show full names.
+
+    Returns:
+        Frame (player_id Int64, full_name Utf8), or None on any failure: names
+        are cosmetic, so callers must keep working without them.
+    """
+    try:
+        from default_repo.utils.connectors.basketball.league.nba import NbaConnector
+
+        response = NbaConnector().fetch_data(
+            "all_players", season=season or current_season_label()
+        )
+        result_set = (response.get("resultSets") or [None])[0]
+        headers = list(result_set["headers"])
+        id_idx = headers.index("PERSON_ID")
+        name_idx = headers.index("DISPLAY_FIRST_LAST")
+        rows = [
+            (row[id_idx], row[name_idx])
+            for row in result_set["rowSet"]
+            if row[id_idx] is not None and row[name_idx]
+        ]
+        if not rows:
+            raise ValueError("commonallplayers returned no players")
+        names = (
+            pl.DataFrame(rows, schema={"player_id": pl.Int64, "full_name": pl.Utf8}, orient="row")
+            .unique(subset="player_id", keep="first")
+        )
+        print(f"Player names loaded: {names.height} players.")
+        return names
+    except Exception as exc:  # noqa: BLE001 - names must never fail a pipeline
+        print(f"WARNING: could not fetch player names ({type(exc).__name__}: {exc}); "
+              "Gold will use the PBP names.")
+        return None
+
+
+# --------------------------------------------------------------------------
 # Gold aggregation
 # --------------------------------------------------------------------------
 def _empty_gold() -> pl.DataFrame:
     return pl.DataFrame(schema=DASHBOARD_GOLD_SCHEMA)
+
+
+def _non_empty(name: str) -> pl.Expr:
+    """Column with empty strings turned into nulls (for coalesce)."""
+    col = pl.col(name)
+    return pl.when(col.str.len_chars() > 0).then(col)
 
 
 def _game_date_expr(pbp_df: pl.DataFrame) -> pl.Expr:
@@ -189,12 +246,20 @@ def _game_date_expr(pbp_df: pl.DataFrame) -> pl.Expr:
     return col.dt.date().alias("game_date")
 
 
-def aggregate_gold(pbp_df: pl.DataFrame) -> pl.DataFrame:
+def aggregate_gold(
+    pbp_df: pl.DataFrame, player_names: Optional[pl.DataFrame] = None
+) -> pl.DataFrame:
     """
     Aggregate Silver PBP into per-player-per-game Gold dashboard stats.
 
     Aggregation is per game, so it can be applied to any subset of games
     (e.g. one batch) with exactly the same result as on the whole dataset.
+
+    Args:
+        pbp_df: Silver PBP frame.
+        player_names: optional (player_id, full_name) dimension. ``player_name``
+            is the full name when known, else the PBP initial-form name
+            (``playernamei``, e.g. "J. Tatum"), else the surname (``playername``).
     """
     if pbp_df.height == 0:
         return _empty_gold()
@@ -239,6 +304,7 @@ def aggregate_gold(pbp_df: pl.DataFrame) -> pl.DataFrame:
         .group_by(["game_id", "personid", "playername", "teamtricode"])
         .agg(
             [
+                pl.col("playernamei").drop_nulls().first().alias("playernamei"),
                 pl.col("points_value").sum().cast(pl.Int64).alias("pts"),
                 pl.col("actionnumber")
                 .filter(pl.col("actiontype").str.contains("rebound"))
@@ -335,10 +401,26 @@ def aggregate_gold(pbp_df: pl.DataFrame) -> pl.DataFrame:
         ]
     )
 
+    if player_names is not None and player_names.height > 0:
+        final_df = final_df.join(
+            player_names.select(
+                pl.col("player_id").cast(pl.Int64).alias("personid"),
+                pl.col("full_name").cast(pl.Utf8),
+            ).unique(subset="personid", keep="first"),
+            on="personid",
+            how="left",
+        )
+    else:
+        final_df = final_df.with_columns(pl.lit(None, dtype=pl.Utf8).alias("full_name"))
+
     final_df = final_df.with_columns(
         [
             pl.col("personid").alias("player_id"),
-            pl.col("playername").alias("player_name"),
+            pl.coalesce(
+                _non_empty("full_name"),
+                _non_empty("playernamei"),
+                _non_empty("playername"),
+            ).alias("player_name"),
             pl.col("teamtricode").alias("team"),
         ]
     )

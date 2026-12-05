@@ -8,7 +8,7 @@ default_repo.utils.pbp.aggregate_gold.
 
 import polars as pl
 
-from default_repo.utils.pbp import aggregate_gold
+from default_repo.utils.pbp import aggregate_gold, fetch_player_names
 
 if "transformer" not in globals():
     from mage_ai.data_preparation.decorators import transformer
@@ -28,9 +28,12 @@ def transform_pbp_to_dashboard_schema(
         pbp_df (pl.DataFrame): Input Play-by-Play (Silver) data.
 
     Returns:
-        pl.DataFrame: Aggregated player statistics with calculated metrics.
+        pl.DataFrame: Aggregated player statistics with calculated metrics
+        (full player names when stats.nba.com is reachable).
     """
-    return aggregate_gold(pbp_df)
+    # Names are fetched once per run; None -> Gold falls back to the PBP names.
+    player_names = fetch_player_names() if pbp_df.height > 0 else None
+    return aggregate_gold(pbp_df, player_names)
 
 
 @test
