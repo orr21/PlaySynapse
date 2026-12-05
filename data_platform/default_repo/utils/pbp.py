@@ -363,16 +363,41 @@ def aggregate_gold(
         )
     )
 
+    # The assisted shot's team is the assister's team.
     stats_ast = (
         df.filter(pl.col("assistpersonid") != 0)
-        .group_by(["game_id", "assistpersonid"])
-        .agg(pl.len().cast(pl.Int64).alias("ast"))
+        .group_by(["game_id", "assistpersonid", "teamtricode"])
+        .agg(
+            [
+                pl.len().cast(pl.Int64).alias("ast"),
+                pl.col("assistplayernameinitial")
+                .drop_nulls()
+                .first()
+                .alias("playernamei_ast"),
+            ]
+        )
         .rename({"assistpersonid": "personid"})
     )
 
-    stats = stats_main.join(
-        stats_ast, on=["game_id", "personid"], how="left"
-    ).with_columns(pl.col("ast").fill_null(0))
+    # Full join: NBA PBP does not log substitutions between periods, so a
+    # player can have assists without ever appearing as ``personid``. A left
+    # join would drop him (and his assists) from Gold.
+    count_cols = [
+        "pts", "reb", "fga", "fgm", "3pa", "3pm", "fta", "ftm", "tov", "stl", "blk", "ast",
+    ]
+    stats = (
+        stats_main.join(
+            stats_ast,
+            on=["game_id", "personid", "teamtricode"],
+            how="full",
+            coalesce=True,
+        )
+        .with_columns(
+            [pl.col(c).fill_null(0) for c in count_cols]
+            + [pl.coalesce("playernamei", "playernamei_ast").alias("playernamei")]
+        )
+        .drop("playernamei_ast")
+    )
 
     meta = (
         df.group_by("game_id")

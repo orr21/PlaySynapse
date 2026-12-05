@@ -105,6 +105,36 @@ def test_assists_are_credited_to_the_assister_not_the_scorer(gold_a):
     assert player(gold_a, ADEBAYO)["ast"] == 0
 
 
+def assist_only_payload():
+    # Brown only ever appears as assistPersonId (substitutions between periods
+    # are not logged in the PBP, so he has no row of his own as personId).
+    return payload("g_assist_only", [
+        action(1, "3pt", person=TATUM, result="Made", assist=BROWN),
+        action(2, "2pt", person=TATUM, result="Made", assist=BROWN),
+        action(3, "2pt", person=TATUM, result="Missed"),
+        action(4, "2pt", person=ADEBAYO, result="Made"),
+    ])
+
+
+def test_assist_only_player_keeps_a_gold_row():
+    gold = aggregate_gold(silver(assist_only_payload()))
+    b = player(gold, BROWN)
+    assert b["ast"] == 2
+    for col in ("pts", "reb", "fga", "fgm", "3pa", "3pm", "fta", "ftm", "tov", "stl", "blk"):
+        assert b[col] == 0, col
+    assert (b["pct_fg"], b["pct_ft"], b["pct_3"]) == (0, 0, 0)
+    assert (b["team"], b["opponent"]) == (BOS, MIA)
+    assert b["player_name"] == "J. Brown"  # assist initial name
+    # No assist is lost: sum of ast == assisted made shots.
+    assert gold["ast"].sum() == 2
+
+
+def test_assist_only_player_uses_full_name_from_dimension():
+    names = pl.DataFrame({"player_id": [BROWN], "full_name": ["Jaylen Brown"]})
+    gold = aggregate_gold(silver(assist_only_payload()), names)
+    assert player(gold, BROWN)["player_name"] == "Jaylen Brown"
+
+
 def test_turnover_total_counter_is_ignored_in_favour_of_row_count():
     # `turnoverTotal` is a running game counter; Gold must count turnover rows.
     raw = payload("g", [
