@@ -259,13 +259,19 @@ DASHBOARD_GOLD_SCHEMA = {
 # ==========================================
 # 🚨 CRITICAL COLUMNS (NON-NULLABLE)
 # ==========================================
-PBP_SILVER_CRITICAL = ["game_id", "actionnumber", "period"]
+PBP_SILVER_CRITICAL = ["game_id", "actionnumber", "period", "action_timestamp"]
 PLAYERS_SILVER_CRITICAL = ["player_id", "season"]
 TEAMS_SILVER_CRITICAL = ["teamid", "season"]
 DASHBOARD_GOLD_CRITICAL = ["game_id", "player_id", "points_value"]
 # Note: points_value is critical for sum, but in gold 'pts' is the output.
 # Gold criticals:
-DASHBOARD_GOLD_OUTPUT_CRITICAL = ["game_id", "player_id", "pts", "season"]
+DASHBOARD_GOLD_OUTPUT_CRITICAL = [
+    "game_id",
+    "player_id",
+    "pts",
+    "season",
+    "game_date",
+]
 
 
 # Helper para validación en tests

@@ -201,6 +201,18 @@ def _process_batch(
         if frame is None:
             fail(gid, "parse_failed", "no actions")
             continue
+        n_null_ts = frame["action_timestamp"].null_count()
+        if n_null_ts == frame.height:
+            # Every timestamp failed to parse: writing it would land the game
+            # in __HIVE_DEFAULT_PARTITION__ with a null game_date. Fail loudly.
+            sample = frame["timeactual"].drop_nulls().head(1).to_list()
+            fail(
+                gid,
+                "parse_failed",
+                f"action_timestamp is null for all {frame.height} rows "
+                f"(timeActual sample: {sample})",
+            )
+            continue
         manifest[gid]["n_actions"] = frame.height
         manifest[gid]["status"] = "ok"
         manifest[gid]["error"] = None

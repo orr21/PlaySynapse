@@ -111,12 +111,18 @@ def parse_pbp_game(
     return _derive_time_columns(df)
 
 
+# Real CDN values look like "2025-02-22T01:42:33.5Z": a fraction of variable
+# length (or none) followed by a literal "Z". Without ``time_zone`` polars
+# infers a *naive* pattern, which does not allow the trailing "Z", and with
+# ``strict=False`` every such value silently becomes null.
+_TIME_ACTUAL_FORMAT = "%Y-%m-%dT%H:%M:%S%.fZ"
+
+
 def _derive_time_columns(df: pl.DataFrame) -> pl.DataFrame:
     """action_timestamp (UTC -> America/New_York) and year/month/day."""
     ts = (
         pl.col("timeactual")
-        .str.to_datetime(strict=False)
-        .dt.replace_time_zone("UTC")
+        .str.to_datetime(format=_TIME_ACTUAL_FORMAT, time_zone="UTC", strict=False)
         .dt.convert_time_zone("America/New_York")
         .cast(PBP_SILVER_SCHEMA["action_timestamp"])
     )
@@ -167,6 +173,22 @@ def _empty_gold() -> pl.DataFrame:
     return pl.DataFrame(schema=DASHBOARD_GOLD_SCHEMA)
 
 
+def _game_date_expr(pbp_df: pl.DataFrame) -> pl.Expr:
+    """
+    Calendar date (America/New_York) of each action, as ``game_date``.
+
+    Silver normally carries a tz-aware ``action_timestamp`` already in ET. A
+    plain-string timestamp (legacy data) is parsed with the CDN format.
+    """
+    col = pl.col("action_timestamp")
+    dtype = pbp_df.schema.get("action_timestamp")
+    if dtype == pl.Utf8:
+        col = col.str.to_datetime(
+            format=_TIME_ACTUAL_FORMAT, time_zone="UTC", strict=False
+        ).dt.convert_time_zone("America/New_York")
+    return col.dt.date().alias("game_date")
+
+
 def aggregate_gold(pbp_df: pl.DataFrame) -> pl.DataFrame:
     """
     Aggregate Silver PBP into per-player-per-game Gold dashboard stats.
@@ -190,14 +212,7 @@ def aggregate_gold(pbp_df: pl.DataFrame) -> pl.DataFrame:
             pl.col("assistpersonid").cast(pl.Int64).fill_null(0),
             pl.col("actiontype").str.to_lowercase().fill_null(""),
             pl.col("shotresult").str.to_lowercase().fill_null(""),
-            (
-                pl.col("action_timestamp")
-                .str.to_datetime()
-                .dt.date()
-                .alias("game_date")
-                if pbp_df.schema.get("action_timestamp") == pl.Utf8
-                else pl.col("action_timestamp").dt.date().alias("game_date")
-            ),
+            _game_date_expr(pbp_df),
         ]
     ).with_columns(
         pl.when(
@@ -298,7 +313,7 @@ def aggregate_gold(pbp_df: pl.DataFrame) -> pl.DataFrame:
         .agg(
             [
                 pl.col("season").first().alias("season"),
-                pl.col("game_date").first().alias("game_date"),
+                pl.col("game_date").min().alias("game_date"),
             ]
         )
         .join(game_opponents, on="game_id")
