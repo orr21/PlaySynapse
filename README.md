@@ -93,6 +93,10 @@ Available services once running:
     pip install -r requirements.txt
     python realtime_simulator.py
     ```
+    Optional flags: `--game-id GAME_ID` (repeatable, default `0022300650`), `--speed N` (replay speed multiplier, default `1.0`) and `--bootstrap HOST:PORT` (default: env `BOOTSTRAP_SERVERS` or `localhost:19092`). For example:
+    ```bash
+    python realtime_simulator.py --game-id 0022300650 --game-id 0022300651 --speed 2
+    ```
 3. Open the **NBA Live App** to watch the live narration and the **NBA Dashboard** for historical analysis.
 
 ## 📊 Tech Stack

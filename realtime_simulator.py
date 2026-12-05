@@ -6,6 +6,7 @@ and replaying it to a Kafka topic ('nba_live') at a controlled speed.
 It handles time synchronization to mimic real-time data ingestion.
 """
 
+import argparse
 import json
 import requests
 import socket
@@ -15,6 +16,8 @@ import threading
 from confluent_kafka import Producer
 import os
 from typing import List, Dict, Any, Optional
+
+DEFAULT_BOOTSTRAP = os.getenv("BOOTSTRAP_SERVERS", "localhost:19092")
 
 GAMES_TO_SIMULATE = [
     {"id": "0022300650", "name": "Lakers vs Celtics"},
@@ -29,7 +32,7 @@ SPEED_MULTIPLIER = 1.0
 QUARTER_BREAK_SECONDS = 5.0
 
 KAFKA_CONF = {
-    "bootstrap.servers": os.getenv("BOOTSTRAP_SERVERS", "localhost:19092"),
+    "bootstrap.servers": DEFAULT_BOOTSTRAP,
     "client.id": socket.gethostname(),
 }
 
@@ -70,14 +73,34 @@ def get_period_duration(period: int) -> int:
     return 300 if period > 4 else 720
 
 
-def run_game_simulation(game_info: Dict[str, str], producer: Producer) -> None:
+def delivery_report(err: Any, msg: Any) -> None:
+    """
+    Producer delivery callback: reports failed deliveries.
+
+    Args:
+        err: Delivery error, or None on success.
+        msg: The message that was produced.
+    """
+    if err is not None:
+        print(f"❌ Fallo de entrega en {msg.topic()} (key={msg.key()}): {err}")
+
+
+def run_game_simulation(
+    game_info: Dict[str, str],
+    producer: Producer,
+    speed: float = SPEED_MULTIPLIER,
+    stop_event: Optional[threading.Event] = None,
+) -> None:
     """
     Simulates a single game execution in a separate thread.
 
     Args:
         game_info (Dict): Dictionary with 'id' and 'name'.
         producer (Producer): Kafka Producer instance.
+        speed (float): Replay speed multiplier (1.0 = real time).
+        stop_event (threading.Event, optional): Set to stop the simulation early.
     """
+    stop_event = stop_event or threading.Event()
     game_id = game_info["id"]
     game_name = game_info.get("name", game_id)
 
@@ -94,7 +117,7 @@ def run_game_simulation(game_info: Dict[str, str], producer: Producer) -> None:
 
         actions.sort(
             key=lambda x: (
-                x.get("period", 1),
+                x.get("period") or 1,
                 -clock_to_seconds(x.get("clock", "PT12M00.00S")),
                 x.get("actionNumber", 0),
             )
@@ -106,7 +129,10 @@ def run_game_simulation(game_info: Dict[str, str], producer: Producer) -> None:
         quarter_start_real_time = 0
 
         for action in actions:
-            action_period = action.get("period")
+            if stop_event.is_set():
+                break
+
+            action_period = action.get("period") or 1
 
             clock_remaining = clock_to_seconds(action.get("clock"))
 
@@ -115,7 +141,8 @@ def run_game_simulation(game_info: Dict[str, str], producer: Producer) -> None:
                     print(
                         f"⏸️  [{game_name}] Fin del Q{current_period}. Pausa de {QUARTER_BREAK_SECONDS}s..."
                     )
-                    time.sleep(QUARTER_BREAK_SECONDS)
+                    if stop_event.wait(QUARTER_BREAK_SECONDS):
+                        break
 
                 current_period = action_period
 
@@ -126,23 +153,26 @@ def run_game_simulation(game_info: Dict[str, str], producer: Producer) -> None:
             game_seconds_elapsed = period_length - clock_remaining
 
             target_real_time = quarter_start_real_time + (
-                game_seconds_elapsed / SPEED_MULTIPLIER
+                game_seconds_elapsed / speed
             )
 
             now = time.time()
             wait_time = target_real_time - now
 
-            if wait_time > 0:
-                time.sleep(wait_time)
+            if wait_time > 0 and stop_event.wait(wait_time):
+                break
 
             producer.produce(
-                TOPIC_NAME, key=str(game_id), value=json.dumps(action).encode("utf-8")
+                TOPIC_NAME,
+                key=str(game_id),
+                value=json.dumps(action).encode("utf-8"),
+                on_delivery=delivery_report,
             )
 
             producer.poll(0)
 
             clean_clock = (
-                action.get("clock").replace("PT", "").replace("M", ":").replace("S", "")
+                (action.get("clock") or "").replace("PT", "").replace("M", ":").replace("S", "")
             )
             print(
                 f"🏀 [{game_name}] Q{current_period} {clean_clock} | {action.get('actionType')} - {action.get('description')}"
@@ -155,17 +185,67 @@ def run_game_simulation(game_info: Dict[str, str], producer: Producer) -> None:
         traceback.print_exc()
 
 
+def parse_args() -> argparse.Namespace:
+    """Parses command line arguments."""
+    parser = argparse.ArgumentParser(
+        description="Replays NBA play-by-play data to Kafka as if the game were live."
+    )
+    parser.add_argument(
+        "--game-id",
+        action="append",
+        dest="game_ids",
+        metavar="GAME_ID",
+        help="NBA game id to simulate (repeatable). "
+        "Default: " + ", ".join(g["id"] for g in GAMES_TO_SIMULATE),
+    )
+    parser.add_argument(
+        "--speed",
+        type=float,
+        default=SPEED_MULTIPLIER,
+        help="Replay speed multiplier (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--bootstrap",
+        default=DEFAULT_BOOTSTRAP,
+        help="Kafka bootstrap servers (default: env BOOTSTRAP_SERVERS or %(default)s)",
+    )
+    args = parser.parse_args()
+    if args.speed <= 0:
+        parser.error("--speed must be greater than 0")
+    return args
+
+
 if __name__ == "__main__":
+    args = parse_args()
+
+    if args.game_ids:
+        games = [{"id": gid, "name": gid} for gid in args.game_ids]
+    else:
+        games = GAMES_TO_SIMULATE
+
+    KAFKA_CONF["bootstrap.servers"] = args.bootstrap
     shared_producer = Producer(KAFKA_CONF)
+    stop_event = threading.Event()
     threads = []
 
-    for game in GAMES_TO_SIMULATE:
-        t = threading.Thread(target=run_game_simulation, args=(game, shared_producer))
+    for game in games:
+        t = threading.Thread(
+            target=run_game_simulation,
+            args=(game, shared_producer, args.speed, stop_event),
+        )
         t.start()
         threads.append(t)
 
-    for t in threads:
-        t.join()
+    try:
+        for t in threads:
+            while t.is_alive():
+                t.join(timeout=0.5)
+    except KeyboardInterrupt:
+        print("\n🛑 Interrumpido por el usuario, cerrando...")
+        stop_event.set()
+        for t in threads:
+            t.join()
+    finally:
+        shared_producer.flush()
 
-    shared_producer.flush()
     print("🏁 Fin de la transmisión.")
