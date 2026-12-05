@@ -1,6 +1,6 @@
-FROM mageai/mageai:latest
+FROM mageai/mageai:0.9.81-python3.12
 
-# 3. Instalar dependencias de Python
+# Install pinned Python dependencies
 COPY requirements.txt /home/src/requirements.txt
 RUN pip install --no-cache-dir -r /home/src/requirements.txt
 
