@@ -34,7 +34,8 @@ services:
       - minio_data:/data
 
   minio_init:
-    image: minio/mc
+    # Reuses the MinIO server image, which ships the mc client (minio/mc was removed from Docker Hub)
+    image: orr03/minio-tfm:v1
     depends_on:
       minio:
         condition: service_started
