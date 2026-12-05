@@ -1,4 +1,8 @@
-gradio
-kafka-python
-groq
-huggingface-hub<0.23.0
+gradio==4.44.1
+huggingface-hub==0.25.2
+kafka-python==2.2.15
+groq==0.37.1
+# gradio 4.x breaks with newer FastAPI/Starlette/Pydantic: keep these pinned
+fastapi==0.112.4
+starlette==0.38.6
+pydantic==2.10.6
