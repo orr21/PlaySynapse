@@ -36,6 +36,19 @@ KAFKA_CONF = {
     "client.id": socket.gethostname(),
 }
 
+# Browser-like headers: cdn.nba.com answers 403 to requests without them.
+# Same dict as NBA_HEADERS in
+# data_platform/default_repo/utils/connectors/basketball/api_core.py (source:
+# swar/nba_api). Duplicated here because this script cannot import data_platform.
+NBA_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+    "Accept": "application/json",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Referer": "https://www.nba.com/",
+    "Origin": "https://www.nba.com",
+    "Connection": "keep-alive",
+}
+
 CDN_URL_TEMPLATE = (
     "https://cdn.nba.com/static/json/liveData/playbyplay/playbyplay_{}.json"
 )
@@ -107,7 +120,7 @@ def run_game_simulation(
     try:
         url = CDN_URL_TEMPLATE.format(game_id)
         print(f"📥 [{game_name}] Descargando datos...")
-        response = requests.get(url, timeout=10)
+        response = requests.get(url, headers=NBA_HEADERS, timeout=10)
 
         if response.status_code != 200:
             print(f"❌ [{game_name}] Error HTTP {response.status_code}")
