@@ -13,6 +13,8 @@ import os
 import time
 from typing import Any, Dict, List
 
+from default_repo.utils.connectors.basketball.api_core import NBA_HEADERS
+
 if "data_loader" not in globals():
     from mage_ai.data_preparation.decorators import data_loader
 
@@ -37,6 +39,10 @@ def load_pbp_data(schedule_df: pl.DataFrame, *args, **kwargs) -> pl.DataFrame:
         "AWS_ALLOW_HTTP": "true",
         "AWS_S3_ALLOW_UNSAFE_RENAME": "true",
     }
+
+    if schedule_df is None or schedule_df.height == 0 or "gamedate" not in schedule_df.columns:
+        print("📭 Empty schedule (fetch failed or no data); nothing to download.")
+        return pl.DataFrame()
 
     now = date.today()
     last_3_days = [now - timedelta(days=i) for i in range(1, 4)]
@@ -65,7 +71,7 @@ def load_pbp_data(schedule_df: pl.DataFrame, *args, **kwargs) -> pl.DataFrame:
             f"https://cdn.nba.com/static/json/liveData/playbyplay/playbyplay_{gid}.json"
         )
         try:
-            res = requests.get(url, timeout=15)
+            res = requests.get(url, headers=NBA_HEADERS, timeout=15)
             if res.status_code == 200:
                 all_pbp.append(
                     {
