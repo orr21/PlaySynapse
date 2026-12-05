@@ -8,6 +8,7 @@ radar charts for performance analysis.
 
 import streamlit as st
 import polars as pl
+from deltalake import DeltaTable
 import plotly.graph_objects as go
 import html
 import os
@@ -66,39 +67,70 @@ def filter_players(df: pl.DataFrame, search: str) -> pl.DataFrame:
     )
 
 
-@st.cache_data(ttl=3600)
-def get_nba_data() -> pl.DataFrame:
+GOLD_PATH = os.getenv("GOLD_DELTA_PATH", "s3://gold/nba/pbp/")
+CACHE_TTL = 3600
+
+
+def get_storage_options() -> Dict[str, str]:
     """
-    Loads NBA Play-by-Play Gold data from MinIO (Delta Lake).
+    Builds the MinIO (S3-compatible) storage options from the environment.
 
     Returns:
-        pl.DataFrame: The loaded data, or an empty DataFrame on error.
+        Dict[str, str]: Storage options for deltalake / polars.
     """
-    storage_options = {
+    return {
         "AWS_ENDPOINT_URL": os.getenv("MINIO_ENDPOINT", "http://minio:9000"),
         "AWS_ACCESS_KEY_ID": os.getenv("MINIO_ROOT_USER", "admin"),
         "AWS_SECRET_ACCESS_KEY": os.getenv("MINIO_ROOT_PASSWORD", "password123"),
         "AWS_REGION": "us-east-1",
         "AWS_ALLOW_HTTP": "true",
     }
-    try:
-        path = "s3://gold/nba/pbp/"
-        df = pl.read_delta(path, storage_options=storage_options)
-        df = df.with_columns(
-            [
-                pl.col("game_date").cast(pl.Date),
-                pl.col("season").cast(pl.Utf8),
-                pl.col("game_id").cast(pl.Utf8).str.strip_chars(),
-                pl.col("player_id").cast(pl.Utf8),
-            ]
-        )
-        return fill_metric_nulls(df)
-    except Exception as e:
-        st.error(f"Error loading Delta Lake: {e}")
-        return pl.DataFrame()
 
 
-df_all = get_nba_data()
+@st.cache_data(ttl=CACHE_TTL)
+def get_seasons() -> List[str]:
+    """
+    Lists the available seasons using only the Delta transaction log
+    (partition values of the data files); no data file is read.
+
+    Returns:
+        List[str]: Seasons sorted from newest to oldest.
+
+    Raises:
+        Exception: If the Delta table cannot be read (errors are not cached).
+    """
+    table = DeltaTable(GOLD_PATH, storage_options=get_storage_options())
+    actions = pl.DataFrame(table.get_add_actions(flatten=True))
+    seasons = actions["partition.season"].drop_nulls().cast(pl.Utf8).unique()
+    return seasons.sort(descending=True).to_list()
+
+
+@st.cache_data(ttl=CACHE_TTL, max_entries=2)
+def get_season_data(season: str) -> pl.DataFrame:
+    """
+    Loads the Gold play-by-play rows of a single season. The filter on the
+    'season' partition column lets Delta skip every other season's files.
+
+    Args:
+        season (str): Season to load (e.g. '2024-25').
+
+    Returns:
+        pl.DataFrame: The season's data with normalized types and no null metrics.
+
+    Raises:
+        Exception: If the Delta table cannot be read (errors are not cached).
+    """
+    lf = pl.scan_delta(GOLD_PATH, storage_options=get_storage_options())
+    df = lf.filter(pl.col("season") == season).collect()
+    df = df.with_columns(
+        [
+            pl.col("game_date").cast(pl.Date),
+            pl.col("season").cast(pl.Utf8),
+            pl.col("game_id").cast(pl.Utf8).str.strip_chars(),
+            pl.col("player_id").cast(pl.Utf8),
+        ]
+    )
+    return fill_metric_nulls(df)
 
 
 st.sidebar.title("🏀 NBA Control Panel")
@@ -110,12 +142,20 @@ if st.sidebar.button("🔄 Reload Data"):
 
 st.sidebar.divider()
 
-if not df_all.is_empty():
+try:
+    seasons = get_seasons()
+except Exception as e:
+    st.error(f"Error loading Delta Lake: {e}")
+    seasons = []
 
-    seasons = df_all["season"].unique().sort(descending=True).to_list()
+if seasons:
     sel_season = st.sidebar.selectbox("📅 Season:", seasons, key="season_key")
 
-    df_season = df_all.filter(pl.col("season") == sel_season)
+    try:
+        df_season = get_season_data(sel_season)
+    except Exception as e:
+        st.error(f"Error loading Delta Lake: {e}")
+        st.stop()
 
     use_date = st.sidebar.checkbox("Filter by specific day", value=False)
 
@@ -203,7 +243,7 @@ if not df_all.is_empty():
 
         event = st.dataframe(
             df_final.select(display_cols),
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
             on_select="rerun",
             selection_mode="multi-row",
@@ -320,7 +360,7 @@ if not df_all.is_empty():
                         )
                         st.plotly_chart(
                             fig,
-                            use_container_width=True,
+                            width="stretch",
                             key=f"radar_{p['player_id']}_{idx}",
                         )
                 except Exception as e:
