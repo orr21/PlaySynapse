@@ -30,6 +30,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+from default_repo.utils.connectors.basketball.api_core import NBA_HEADERS
 from default_repo.utils.pbp import (
     GOLD_URI,
     SILVER_URI,
@@ -95,7 +96,7 @@ def build_session(max_workers: int) -> requests.Session:
     session = requests.Session()
     session.mount("https://", adapter)
     session.mount("http://", adapter)
-    session.headers.update({"User-Agent": "Mozilla/5.0"})
+    session.headers.update(NBA_HEADERS)
     return session
 
 

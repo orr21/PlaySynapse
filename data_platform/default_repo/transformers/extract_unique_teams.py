@@ -9,6 +9,8 @@ import polars as pl
 from datetime import datetime
 from typing import Any, Dict, List
 
+from default_repo.utils.result_sets import result_set_frame
+
 if "transformer" not in globals():
     from mage_ai.data_preparation.decorators import transformer
 
@@ -28,34 +30,7 @@ def transform(df_bronze: pl.DataFrame, *args, **kwargs) -> pl.DataFrame:
         pl.DataFrame: DataFrame containing unique team records.
     """
 
-    df_transformed = df_bronze.with_columns(
-        [pl.col("raw_content").str.json_decode()]
-    ).with_columns(
-        [
-            pl.col("raw_content")
-            .struct.field("resultSets")
-            .list.get(0)
-            .alias("result_set")
-        ]
-    )
-
-    df_exploded = df_transformed.select(
-        [
-            "ingested_at",
-            pl.col("season"),
-            pl.col("result_set").struct.field("headers").alias("headers"),
-            pl.col("result_set").struct.field("rowSet").alias("rows"),
-        ]
-    ).explode("rows")
-
-    headers_list = df_exploded["headers"].to_list()[0]
-
-    df_final = df_exploded.with_columns(
-        [
-            pl.col("rows").list.get(i).alias(header.lower())
-            for i, header in enumerate(headers_list)
-        ]
-    )
+    df_final = result_set_frame(df_bronze, passthrough=["ingested_at", "season"])
 
     df_final = df_final.with_columns(
         [
