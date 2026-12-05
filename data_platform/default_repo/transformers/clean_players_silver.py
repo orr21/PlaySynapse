@@ -8,6 +8,7 @@ It explodes the JSON structure, maps headers to columns, and ensures schema comp
 import polars as pl
 from datetime import datetime
 from typing import Any, Dict, List
+from default_repo.utils.result_sets import result_set_frame
 from default_repo.utils.schemas import PLAYERS_SILVER_SCHEMA, PLAYERS_SILVER_CRITICAL
 
 if "transformer" not in globals():
@@ -29,33 +30,7 @@ def transform_to_weekly_scd2(df_bronze: pl.DataFrame, *args, **kwargs) -> pl.Dat
         pl.DataFrame: Transformed DataFrame ready for Silver layer.
     """
 
-    df_transformed = df_bronze.with_columns(
-        [pl.col("raw_content").str.json_decode()]
-    ).with_columns(
-        [
-            pl.col("raw_content")
-            .struct.field("resultSets")
-            .list.get(0)
-            .alias("result_set")
-        ]
-    )
-
-    df_exploded = df_transformed.select(
-        [
-            pl.col("season"),
-            pl.col("result_set").struct.field("headers").alias("headers"),
-            pl.col("result_set").struct.field("rowSet").alias("rows"),
-        ]
-    ).explode("rows")
-
-    headers_list = df_exploded["headers"].to_list()[0]
-
-    df_final = df_exploded.with_columns(
-        [
-            pl.col("rows").list.get(i).alias(header.lower())
-            for i, header in enumerate(headers_list)
-        ]
-    )
+    df_final = result_set_frame(df_bronze, passthrough=["season"])
 
     df_final = df_final.with_columns(
         pl.lit(datetime.now().date()).alias("ingested_date")

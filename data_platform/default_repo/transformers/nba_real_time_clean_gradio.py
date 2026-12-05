@@ -11,6 +11,8 @@ import json
 import time
 from datetime import datetime
 
+from default_repo.utils.connectors.basketball.api_core import NBA_HEADERS
+
 if "transformer" not in globals():
     from mage_ai.data_preparation.decorators import transformer
 
@@ -38,12 +40,8 @@ def fetch_team_names(game_id: str) -> Optional[Dict[str, str]]:
         return None
 
     url = f"https://cdn.nba.com/static/json/liveData/boxscore/boxscore_{game_id}.json"
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-    }
-
     try:
-        res = requests.get(url, headers=headers, timeout=5)
+        res = requests.get(url, headers=NBA_HEADERS, timeout=5)
         if res.status_code == 200:
             game_data = res.json().get("game", {})
             h = game_data.get("homeTeam", {})
