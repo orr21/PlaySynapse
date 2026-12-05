@@ -165,3 +165,14 @@ class ParameterBuilder:
             "StartPeriod": "0",  # 0 = All periods
             "EndPeriod": "14",  # 14 = Covers multiple OTs
         }
+
+    @staticmethod
+    def build_all_players_params(
+        season: str, league_id: str = "00", only_current: bool = False
+    ) -> Dict[str, str]:
+        """Builds parameters for CommonAllPlayers (every player, all seasons)."""
+        return {
+            "LeagueID": league_id,
+            "Season": season,
+            "IsOnlyCurrentSeason": "1" if only_current else "0",
+        }
