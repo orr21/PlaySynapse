@@ -5,10 +5,9 @@ Saves raw Play-by-Play data to MinIO (Bronze Layer).
 Uses dynamic partitioning based on game date and ID.
 """
 
-import boto3
-import os
 import polars as pl
-from typing import Any, Dict, List
+
+from default_repo.utils.pbp import make_s3_client, put_bronze
 
 if "data_exporter" not in globals():
     from mage_ai.data_preparation.decorators import data_exporter
@@ -26,37 +25,13 @@ def export_to_bronze(df: pl.DataFrame, **kwargs) -> None:
         print("⚠️ No hay datos para exportar a Bronze.")
         return
 
-    s3_client = boto3.client(
-        "s3",
-        endpoint_url=os.getenv("MINIO_ENDPOINT", "http://minio:9000"),
-        aws_access_key_id=os.getenv("MINIO_ROOT_USER", "admin"),
-        aws_secret_access_key=os.getenv("MINIO_ROOT_PASSWORD", "password123"),
-        region_name="us-east-1",
-    )
+    s3_client = make_s3_client()
 
     if isinstance(df["ingested_at"][0], str):
         df = df.with_columns(pl.col("ingested_at").str.to_datetime())
 
     for row in df.to_dicts():
-        gid = row["game_id"]
-
-        ts = row["ingested_at"]
-
-        key = (
-            f"nba/pbp/"
-            f"{ts.year}/"
-            f"{ts.month:02d}/"
-            f"{ts.day:02d}/"
-            f"{gid}_raw.json"
-        )
-
+        key = put_bronze(s3_client, row["game_id"], row["ingested_at"], row["raw_content"])
         print(key)
-
-        s3_client.put_object(
-            Bucket="bronze",
-            Key=key,
-            Body=row["raw_content"],
-            ContentType="application/json",
-        )
 
     print(f"✅ {df.height} partidos guardados en Bronze con rutas dinámicas.")
