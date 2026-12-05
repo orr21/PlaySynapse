@@ -9,6 +9,7 @@ radar charts for performance analysis.
 import streamlit as st
 import polars as pl
 import plotly.graph_objects as go
+import html
 import os
 from datetime import date
 from typing import Optional, List, Dict, Any
@@ -29,6 +30,42 @@ st.markdown(
 )
 
 
+METRIC_COLS = ["pts", "reb", "ast", "stl", "blk", "pct_fg"]
+
+
+def fill_metric_nulls(df: pl.DataFrame) -> pl.DataFrame:
+    """
+    Replaces nulls with 0 in the numeric metric columns that are present.
+
+    Args:
+        df (pl.DataFrame): Gold play-by-play data.
+
+    Returns:
+        pl.DataFrame: The data with null metrics filled with 0.
+    """
+    cols = [c for c in METRIC_COLS if c in df.columns]
+    return df.with_columns([pl.col(c).fill_null(0) for c in cols])
+
+
+def filter_players(df: pl.DataFrame, search: str) -> pl.DataFrame:
+    """
+    Filters rows by a literal (non-regex), case-insensitive player name match.
+
+    Args:
+        df (pl.DataFrame): Data with a 'player_name' column.
+        search (str): Text typed by the user.
+
+    Returns:
+        pl.DataFrame: The matching rows (all rows if the search is empty).
+    """
+    search = search.strip().lower()
+    if not search:
+        return df
+    return df.filter(
+        pl.col("player_name").str.to_lowercase().str.contains(search, literal=True)
+    )
+
+
 @st.cache_data(ttl=3600)
 def get_nba_data() -> pl.DataFrame:
     """
@@ -47,7 +84,7 @@ def get_nba_data() -> pl.DataFrame:
     try:
         path = "s3://gold/nba/pbp/"
         df = pl.read_delta(path, storage_options=storage_options)
-        return df.with_columns(
+        df = df.with_columns(
             [
                 pl.col("game_date").cast(pl.Date),
                 pl.col("season").cast(pl.Utf8),
@@ -55,6 +92,7 @@ def get_nba_data() -> pl.DataFrame:
                 pl.col("player_id").cast(pl.Utf8),
             ]
         )
+        return fill_metric_nulls(df)
     except Exception as e:
         st.error(f"Error loading Delta Lake: {e}")
         return pl.DataFrame()
@@ -117,11 +155,8 @@ if not df_all.is_empty():
     else:
         df_final = df_period
 
-    search = st.sidebar.text_input("🔍 Search player:").strip().lower()
-    if search:
-        df_final = df_final.filter(
-            pl.col("player_name").str.to_lowercase().str.contains(search)
-        )
+    search = st.sidebar.text_input("🔍 Search player:")
+    df_final = filter_players(df_final, search)
 
     df_final = df_final.sort("pts", descending=True)
 
@@ -219,7 +254,7 @@ if not df_all.is_empty():
 
                     with cols[i]:
                         st.markdown(
-                            f"<p class='player-title-small'>{p['player_name']}</p>",
+                            f"<p class='player-title-small'>{html.escape(str(p['player_name']))}</p>",
                             unsafe_allow_html=True,
                         )
                         st.caption(f"{p['team']} vs {p['opponent']}")

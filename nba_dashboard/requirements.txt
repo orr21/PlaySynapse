@@ -1,5 +1,4 @@
-streamlit
-polars
-plotly
-deltalake
-s3fs
+streamlit==1.40.2
+polars==1.36.1
+plotly==6.3.0
+deltalake==1.2.1
