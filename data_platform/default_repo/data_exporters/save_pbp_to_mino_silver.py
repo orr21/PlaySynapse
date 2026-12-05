@@ -46,7 +46,6 @@ def export_to_delta(df: pl.DataFrame, **kwargs) -> None:
         "s3://silver/nba/pbp/",
         mode="overwrite",
         storage_options=storage_options,
-        overwrite_schema=True,
         delta_write_options=delta_write_options,
     )
     print(f"✅ PBP Silver organizado por Year/Month/Day para los juegos: {ids_string}")

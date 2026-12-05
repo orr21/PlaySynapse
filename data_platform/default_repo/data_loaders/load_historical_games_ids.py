@@ -10,6 +10,9 @@ import polars as pl
 import time
 from typing import Any, Dict, List
 
+if "data_loader" not in globals():
+    from mage_ai.data_preparation.decorators import data_loader
+
 
 @data_loader
 def load_all_ids(*args, **kwargs) -> pl.DataFrame:

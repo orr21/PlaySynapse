@@ -1,13 +1,12 @@
 """
 Data Exporter: save_pbp_to_minio_gold.
 
-Merges PBP data into the Gold Layer (Delta Lake) with idempotency.
-Deletes existing records for the game before appending new ones.
+Writes PBP data into the Gold Layer (Delta Lake) with idempotency.
+Replaces existing records of the incoming games atomically (replaceWhere).
 """
 
 import os
 import polars as pl
-from deltalake import DeltaTable
 from typing import Any, Dict
 
 if "data_exporter" not in globals():
@@ -60,26 +59,20 @@ def export_to_delta(df: pl.DataFrame, **kwargs) -> None:
         "AWS_S3_ALLOW_UNSAFE_RENAME": "true",
     }
 
-    try:
-        dt = DeltaTable(table_path, storage_options=storage_options)
-        dt.delete(predicate)
-        print(f"🗑️ Deleted old data for games: {ids_list_str}")
-    except Exception as e:
-
-        print(
-            f"⚠️ Table might not exist or delete failed (safe to ignore on first run): {e}"
-        )
-
+    # Single atomic commit (replaceWhere): rows matching the predicate are
+    # replaced by the new data. If the write fails, the table is left untouched.
+    # Also works on the first run, when the table does not exist yet.
     delta_write_options = {
         "partition_by": ["season", "game_date"],
+        "predicate": predicate,
         "schema_mode": "merge",
     }
 
     df.write_delta(
         table_path,
-        mode="append",
+        mode="overwrite",
         storage_options=storage_options,
         delta_write_options=delta_write_options,
     )
 
-    print(f"✅ PBP Gold updated (Delete+Append) for games: {ids_list_str}")
+    print(f"✅ PBP Gold updated (atomic replaceWhere) for games: {ids_list_str}")

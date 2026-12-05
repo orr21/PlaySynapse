@@ -125,9 +125,15 @@ def transform_pbp_to_dashboard_schema(
                 .count()
                 .cast(pl.Int64)
                 .alias("ftm"),
-                pl.col("turnovertotal").sum().fill_null(0).cast(pl.Int64).alias("tov"),
-                pl.col("stealpersonid").is_not_null().sum().cast(pl.Int64).alias("stl"),
-                pl.col("blockpersonid").is_not_null().sum().cast(pl.Int64).alias("blk"),
+                # turnoverTotal is a running counter, so count turnover rows instead.
+                # Steals/blocks are their own actions whose personid is the
+                # stealer/blocker.
+                (pl.col("actiontype") == "turnover")
+                .sum()
+                .cast(pl.Int64)
+                .alias("tov"),
+                (pl.col("actiontype") == "steal").sum().cast(pl.Int64).alias("stl"),
+                (pl.col("actiontype") == "block").sum().cast(pl.Int64).alias("blk"),
             ]
         )
     )
@@ -162,15 +168,10 @@ def transform_pbp_to_dashboard_schema(
             (pl.col("ftm") / pl.col("fta")).fill_nan(0).alias("pct_ft"),
             (pl.col("3pm") / pl.col("3pa")).fill_nan(0).alias("pct_3"),
             pl.lit(0).alias("plus_minus"),
-            pl.struct(["teamtricode", "teams"])
-            .map_elements(
-                lambda x: (
-                    [t for t in x["teams"] if t != x["teamtricode"]][0]
-                    if len(x["teams"]) > 1
-                    else "Unknown"
-                ),
-                return_dtype=pl.Utf8,
-            )
+            pl.col("teams")
+            .list.set_difference(pl.concat_list("teamtricode"))
+            .list.first()
+            .fill_null("Unknown")
             .alias("opponent"),
         ]
     )
@@ -191,7 +192,7 @@ def transform_pbp_to_dashboard_schema(
     for col_name, dtype in DASHBOARD_GOLD_SCHEMA.items():
         final_cols.append(pl.col(col_name).cast(dtype, strict=False))
 
-    return final_df.select(final_cols).sort("pts", descending=True).unique()
+    return final_df.select(final_cols).unique().sort("pts", descending=True)
 
 
 @test
