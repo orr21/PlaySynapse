@@ -201,7 +201,7 @@ jobs:
 
       # Informational for now (exit-code 0); tighten to 1 once the baseline is clean.
       - name: Trivy image scan
-        uses: aquasecurity/trivy-action@0.33.1
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: playsynapse-ci/${{ matrix.name }}:ci
           format: table
