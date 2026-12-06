@@ -46,16 +46,29 @@ class TestLiveAppUI(unittest.TestCase):
 
     def test_render_status_bar(self):
         html_out = render_status_bar(
-            kafka_connected=True,
+            stream_connected=True,
             active_games=2,
-            groq_enabled=False,
+            llm_enabled=False,
             paused=True,
+            llm_provider="groq",
         )
-        self.assertIn("Stream Conectado", html_out)
+        self.assertIn("Kinesis Conectado", html_out)
         self.assertIn("2", html_out)
         self.assertIn("partidos activos", html_out)
         self.assertIn("Sin GROQ_API_KEY", html_out)
         self.assertIn("En Pausa", html_out)
+
+        bedrock_out = render_status_bar(
+            stream_connected=False,
+            active_games=1,
+            llm_enabled=True,
+            paused=False,
+            llm_provider="bedrock",
+        )
+        self.assertIn("Reconectando Kinesis", bedrock_out)
+        self.assertIn("1", bedrock_out)
+        self.assertIn("partido activo", bedrock_out)
+        self.assertIn("Bedrock AI Activo", bedrock_out)
 
     def test_render_scoreboard_live_clutch_fallback_and_xss(self):
         clutch_sb = render_scoreboard(

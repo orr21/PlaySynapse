@@ -1,7 +1,7 @@
 """
 NBA Gold Analytics Dashboard (Streamlit).
 
-Visualizes data from the Gold layer (Delta Lake/MinIO) with season/day/game/team/player
+Visualizes data from the Gold layer (Delta Lake on Amazon S3 / LocalStack) with season/day/game/team/player
 filtering, Season Averages vs Game Performances views, KPI summary cards, overlaid
 multi-player radar comparisons, scoring-efficiency visuals, and team breakdowns.
 """
@@ -175,21 +175,36 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-GOLD_PATH = os.getenv("GOLD_DELTA_PATH", "s3://gold/nba/pbp/")
+S3_GOLD_BUCKET = os.getenv("S3_GOLD_BUCKET", "playsynapse-gold-local").strip() or "playsynapse-gold-local"
+GOLD_PATH = os.getenv("GOLD_DELTA_PATH", f"s3://{S3_GOLD_BUCKET}/nba/pbp/")
 CACHE_TTL = 3600
 
 
 def get_storage_options() -> Dict[str, str]:
     """
-    Builds the MinIO (S3-compatible) storage options from the environment.
+    Builds Delta Lake / Polars storage options for Amazon S3 or LocalStack S3.
     """
-    return {
-        "AWS_ENDPOINT_URL": os.getenv("MINIO_ENDPOINT", "http://minio:9000"),
-        "AWS_ACCESS_KEY_ID": os.getenv("MINIO_ROOT_USER", "admin"),
-        "AWS_SECRET_ACCESS_KEY": os.getenv("MINIO_ROOT_PASSWORD", "password123"),
-        "AWS_REGION": "us-east-1",
-        "AWS_ALLOW_HTTP": "true",
+    opts: Dict[str, str] = {
+        "AWS_REGION": os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION") or "us-east-1",
     }
+
+    endpoint = os.getenv("AWS_ENDPOINT_URL", "").strip()
+    if endpoint:
+        opts["AWS_ENDPOINT_URL"] = endpoint
+        if endpoint.startswith("http://"):
+            opts["AWS_ALLOW_HTTP"] = "true"
+
+    access_key = os.getenv("AWS_ACCESS_KEY_ID", "").strip()
+    secret_key = os.getenv("AWS_SECRET_ACCESS_KEY", "").strip()
+    if access_key and secret_key:
+        opts["AWS_ACCESS_KEY_ID"] = access_key
+        opts["AWS_SECRET_ACCESS_KEY"] = secret_key
+
+    session_token = os.getenv("AWS_SESSION_TOKEN", "").strip()
+    if session_token:
+        opts["AWS_SESSION_TOKEN"] = session_token
+
+    return opts
 
 
 @st.cache_data(ttl=CACHE_TTL)

@@ -1,45 +1,38 @@
 """
-Real-Time NBA Simulator.
+Real-Time NBA Simulator & Live Poller (Amazon Kinesis Data Streams).
 
-This script simulates a live NBA game by fetching Play-by-Play data from the NBA CDN
-and replaying it to a Kafka topic ('nba_live') at a controlled speed.
-It handles time synchronization to mimic real-time data ingestion.
+Supports two modes:
+- Replay mode (default): fetches a finished game's Play-by-Play from the NBA CDN
+  and replays it to Kinesis ('nba-live-events') at a controlled speed.
+- Live mode (--live): discovers active NBA games (gameStatus == 2) or watches
+  specified --game-id values, polling cdn.nba.com with ETag / If-None-Match and
+  emitting only newly arrived actions.
 """
 
 import argparse
 import json
-import requests
-import socket
-import time
+import os
 import re
 import threading
-from confluent_kafka import Producer
-import os
-from typing import List, Dict, Any, Optional
+import time
+from typing import Any, Dict, List, Optional, Set
 
-DEFAULT_BOOTSTRAP = os.getenv("BOOTSTRAP_SERVERS", "localhost:19092")
+import boto3
+import requests
+
+DEFAULT_STREAM = os.getenv("KINESIS_RAW_STREAM", "nba-live-events")
+DEFAULT_ENDPOINT_URL = os.getenv("AWS_ENDPOINT_URL", "http://localhost:4566")
+DEFAULT_REGION = os.getenv("AWS_REGION", "us-east-1")
 
 GAMES_TO_SIMULATE = [
     {"id": "0022300650", "name": "Lakers vs Celtics"},
 ]
 
-TOPIC_NAME = "nba_live"
-
-
 SPEED_MULTIPLIER = 1.0
-
-
 QUARTER_BREAK_SECONDS = 5.0
-
-KAFKA_CONF = {
-    "bootstrap.servers": DEFAULT_BOOTSTRAP,
-    "client.id": socket.gethostname(),
-}
+DEFAULT_POLL_INTERVAL = 10.0
 
 # Browser-like headers: cdn.nba.com answers 403 to requests without them.
-# Same dict as NBA_HEADERS in
-# data_platform/default_repo/utils/connectors/basketball/api_core.py (source:
-# swar/nba_api). Duplicated here because this script cannot import data_platform.
 NBA_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
     "Accept": "application/json",
@@ -52,18 +45,23 @@ NBA_HEADERS = {
 CDN_URL_TEMPLATE = (
     "https://cdn.nba.com/static/json/liveData/playbyplay/playbyplay_{}.json"
 )
+SCOREBOARD_URL = (
+    "https://cdn.nba.com/static/json/liveData/scoreboard/todaysScoreboard_00.json"
+)
+
+
+def make_kinesis_client(endpoint_url: Optional[str]) -> Any:
+    """Builds a boto3 Kinesis client targeting LocalStack when endpoint_url is non-empty."""
+    kwargs: Dict[str, Any] = {"region_name": DEFAULT_REGION}
+    if endpoint_url:
+        kwargs["endpoint_url"] = endpoint_url
+        kwargs["aws_access_key_id"] = os.getenv("AWS_ACCESS_KEY_ID", "test")
+        kwargs["aws_secret_access_key"] = os.getenv("AWS_SECRET_ACCESS_KEY", "test")
+    return boto3.client("kinesis", **kwargs)
 
 
 def clock_to_seconds(clock_str: str) -> float:
-    """
-    Converts NBA API clock format (PT12M00.00S) to remaining seconds.
-
-    Args:
-        clock_str (str): Clock string from API.
-
-    Returns:
-        float: Remaining seconds in the period.
-    """
+    """Converts NBA API clock format (PT12M00.00S) to remaining seconds."""
     if not clock_str:
         return 0.0
 
@@ -74,45 +72,34 @@ def clock_to_seconds(clock_str: str) -> float:
 
 
 def get_period_duration(period: int) -> int:
-    """
-    Returns total duration of a period in seconds.
-
-    Args:
-        period (int): Period number (1-4 for regular, >4 for OT).
-
-    Returns:
-        int: Duration in seconds (720 for regular, 300 for OT).
-    """
+    """Returns total duration of a period in seconds (720 regular, 300 OT)."""
     return 300 if period > 4 else 720
 
 
-def delivery_report(err: Any, msg: Any) -> None:
-    """
-    Producer delivery callback: reports failed deliveries.
-
-    Args:
-        err: Delivery error, or None on success.
-        msg: The message that was produced.
-    """
-    if err is not None:
-        print(f"❌ Fallo de entrega en {msg.topic()} (key={msg.key()}): {err}")
+def put_action_to_kinesis(
+    kinesis_client: Any,
+    stream_name: str,
+    game_id: str,
+    action: Dict[str, Any],
+) -> None:
+    """Publishes a single NBA play-by-play action to Amazon Kinesis."""
+    payload = dict(action)
+    payload.setdefault("gameId", str(game_id))
+    kinesis_client.put_record(
+        StreamName=stream_name,
+        Data=json.dumps(payload).encode("utf-8"),
+        PartitionKey=str(game_id),
+    )
 
 
 def run_game_simulation(
     game_info: Dict[str, str],
-    producer: Producer,
+    kinesis_client: Any,
+    stream_name: str = DEFAULT_STREAM,
     speed: float = SPEED_MULTIPLIER,
     stop_event: Optional[threading.Event] = None,
 ) -> None:
-    """
-    Simulates a single game execution in a separate thread.
-
-    Args:
-        game_info (Dict): Dictionary with 'id' and 'name'.
-        producer (Producer): Kafka Producer instance.
-        speed (float): Replay speed multiplier (1.0 = real time).
-        stop_event (threading.Event, optional): Set to stop the simulation early.
-    """
+    """Replays a single finished game to Kinesis in a thread."""
     stop_event = stop_event or threading.Event()
     game_id = game_info["id"]
     game_name = game_info.get("name", game_id)
@@ -127,7 +114,6 @@ def run_game_simulation(
             return
 
         actions = response.json()["game"]["actions"]
-
         actions.sort(
             key=lambda x: (
                 x.get("period") or 1,
@@ -136,17 +122,16 @@ def run_game_simulation(
             )
         )
 
-        print(f"🚀 [{game_name}] Iniciando simulación sincronizada...")
+        print(f"🚀 [{game_name}] Iniciando simulación hacia Kinesis '{stream_name}'...")
 
         current_period = 0
-        quarter_start_real_time = 0
+        quarter_start_real_time = 0.0
 
         for action in actions:
             if stop_event.is_set():
                 break
 
             action_period = action.get("period") or 1
-
             clock_remaining = clock_to_seconds(action.get("clock"))
 
             if action_period != current_period:
@@ -158,31 +143,18 @@ def run_game_simulation(
                         break
 
                 current_period = action_period
-
                 quarter_start_real_time = time.time()
                 print(f"▶️  [{game_name}] Inicio Q{current_period}")
 
             period_length = get_period_duration(current_period)
             game_seconds_elapsed = period_length - clock_remaining
+            target_real_time = quarter_start_real_time + (game_seconds_elapsed / speed)
 
-            target_real_time = quarter_start_real_time + (
-                game_seconds_elapsed / speed
-            )
-
-            now = time.time()
-            wait_time = target_real_time - now
-
+            wait_time = target_real_time - time.time()
             if wait_time > 0 and stop_event.wait(wait_time):
                 break
 
-            producer.produce(
-                TOPIC_NAME,
-                key=str(game_id),
-                value=json.dumps(action).encode("utf-8"),
-                on_delivery=delivery_report,
-            )
-
-            producer.poll(0)
+            put_action_to_kinesis(kinesis_client, stream_name, game_id, action)
 
             clean_clock = (
                 (action.get("clock") or "").replace("PT", "").replace("M", ":").replace("S", "")
@@ -198,18 +170,115 @@ def run_game_simulation(
         traceback.print_exc()
 
 
+def discover_live_games() -> List[Dict[str, str]]:
+    """Polls todaysScoreboard_00.json for active NBA games (gameStatus == 2)."""
+    res = requests.get(SCOREBOARD_URL, headers=NBA_HEADERS, timeout=10)
+    res.raise_for_status()
+    games = res.json().get("scoreboard", {}).get("games", [])
+    live: List[Dict[str, str]] = []
+    for g in games:
+        if g.get("gameStatus") == 2:
+            home = g.get("homeTeam", {}).get("teamTricode", "HOME")
+            away = g.get("awayTeam", {}).get("teamTricode", "AWAY")
+            live.append({"id": str(g["gameId"]), "name": f"{home} vs {away}"})
+    return live
+
+
+def run_live_poller(
+    kinesis_client: Any,
+    stream_name: str,
+    game_ids: Optional[List[str]] = None,
+    poll_interval: float = DEFAULT_POLL_INTERVAL,
+    stop_event: Optional[threading.Event] = None,
+) -> None:
+    """
+    Polls live NBA games from cdn.nba.com with ETag caching and publishes new
+    actions (deduplicated by actionNumber) to Kinesis. Skips existing actions
+    on first poll so mid-game joins do not flood the stream.
+    """
+    stop_event = stop_event or threading.Event()
+    etags: Dict[str, str] = {}
+    seen_actions: Dict[str, Set[int]] = {}
+    session = requests.Session()
+    session.headers.update(NBA_HEADERS)
+
+    print(f"🔴 Live mode active -> Kinesis '{stream_name}' (poll every {poll_interval}s)")
+
+    while not stop_event.is_set():
+        try:
+            if game_ids:
+                targets = [{"id": gid, "name": gid} for gid in game_ids]
+            else:
+                targets = discover_live_games()
+
+            if not targets:
+                print("⏳ No live NBA games in progress right now. Checking again...")
+            for game in targets:
+                if stop_event.is_set():
+                    break
+                gid = game["id"]
+                name = game["name"]
+                headers = {}
+                if gid in etags:
+                    headers["If-None-Match"] = etags[gid]
+
+                res = session.get(
+                    CDN_URL_TEMPLATE.format(gid), headers=headers, timeout=10
+                )
+                if res.status_code == 304:
+                    continue
+                if res.status_code != 200:
+                    print(f"⚠️ [{name}] CDN HTTP {res.status_code}")
+                    continue
+
+                if res.headers.get("ETag"):
+                    etags[gid] = res.headers["ETag"]
+
+                actions = res.json().get("game", {}).get("actions", [])
+                actions.sort(key=lambda a: a.get("actionNumber", 0))
+
+                if gid not in seen_actions:
+                    seen_actions[gid] = {
+                        int(a["actionNumber"])
+                        for a in actions
+                        if a.get("actionNumber") is not None
+                    }
+                    print(
+                        f"👀 [{name}] Joined live game ({len(seen_actions[gid])} prior actions skipped)"
+                    )
+                    continue
+
+                seen = seen_actions[gid]
+                new_actions = [
+                    a
+                    for a in actions
+                    if a.get("actionNumber") is not None
+                    and int(a["actionNumber"]) not in seen
+                ]
+                for action in new_actions:
+                    put_action_to_kinesis(kinesis_client, stream_name, gid, action)
+                    seen.add(int(action["actionNumber"]))
+                    print(
+                        f"🔴 [{name}] Q{action.get('period')} | {action.get('actionType')} - {action.get('description')}"
+                    )
+        except Exception as exc:
+            print(f"⚠️ Live poller error: {exc}")
+
+        stop_event.wait(poll_interval)
+
+
 def parse_args() -> argparse.Namespace:
     """Parses command line arguments."""
     parser = argparse.ArgumentParser(
-        description="Replays NBA play-by-play data to Kafka as if the game were live."
+        description="Replays or polls NBA play-by-play data into Amazon Kinesis."
     )
     parser.add_argument(
         "--game-id",
         action="append",
         dest="game_ids",
         metavar="GAME_ID",
-        help="NBA game id to simulate (repeatable). "
-        "Default: " + ", ".join(g["id"] for g in GAMES_TO_SIMULATE),
+        help="NBA game id to simulate or poll (repeatable). "
+        "Default in replay mode: " + ", ".join(g["id"] for g in GAMES_TO_SIMULATE),
     )
     parser.add_argument(
         "--speed",
@@ -218,47 +287,75 @@ def parse_args() -> argparse.Namespace:
         help="Replay speed multiplier (default: %(default)s)",
     )
     parser.add_argument(
-        "--bootstrap",
-        default=DEFAULT_BOOTSTRAP,
-        help="Kafka bootstrap servers (default: env BOOTSTRAP_SERVERS or %(default)s)",
+        "--stream",
+        default=DEFAULT_STREAM,
+        help="Target Kinesis stream name (default: env KINESIS_RAW_STREAM or %(default)s)",
+    )
+    parser.add_argument(
+        "--endpoint-url",
+        default=DEFAULT_ENDPOINT_URL,
+        help="AWS/LocalStack endpoint URL; pass '' for real AWS (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--live",
+        action="store_true",
+        help="Poll live NBA games in real time instead of replaying a finished game.",
+    )
+    parser.add_argument(
+        "--poll-interval",
+        type=float,
+        default=DEFAULT_POLL_INTERVAL,
+        help="Seconds between CDN polls in --live mode (default: %(default)s)",
     )
     args = parser.parse_args()
     if args.speed <= 0:
         parser.error("--speed must be greater than 0")
+    if args.poll_interval <= 0:
+        parser.error("--poll-interval must be greater than 0")
     return args
 
 
 if __name__ == "__main__":
     args = parse_args()
-
-    if args.game_ids:
-        games = [{"id": gid, "name": gid} for gid in args.game_ids]
-    else:
-        games = GAMES_TO_SIMULATE
-
-    KAFKA_CONF["bootstrap.servers"] = args.bootstrap
-    shared_producer = Producer(KAFKA_CONF)
+    endpoint = args.endpoint_url.strip() or None
+    client = make_kinesis_client(endpoint)
     stop_event = threading.Event()
-    threads = []
 
-    for game in games:
-        t = threading.Thread(
-            target=run_game_simulation,
-            args=(game, shared_producer, args.speed, stop_event),
-        )
-        t.start()
-        threads.append(t)
+    if args.live:
+        try:
+            run_live_poller(
+                kinesis_client=client,
+                stream_name=args.stream,
+                game_ids=args.game_ids,
+                poll_interval=args.poll_interval,
+                stop_event=stop_event,
+            )
+        except KeyboardInterrupt:
+            print("\n🛑 Interrumpido por el usuario, cerrando...")
+            stop_event.set()
+    else:
+        if args.game_ids:
+            games = [{"id": gid, "name": gid} for gid in args.game_ids]
+        else:
+            games = GAMES_TO_SIMULATE
 
-    try:
-        for t in threads:
-            while t.is_alive():
-                t.join(timeout=0.5)
-    except KeyboardInterrupt:
-        print("\n🛑 Interrumpido por el usuario, cerrando...")
-        stop_event.set()
-        for t in threads:
-            t.join()
-    finally:
-        shared_producer.flush()
+        threads = []
+        for game in games:
+            t = threading.Thread(
+                target=run_game_simulation,
+                args=(game, client, args.stream, args.speed, stop_event),
+            )
+            t.start()
+            threads.append(t)
+
+        try:
+            for t in threads:
+                while t.is_alive():
+                    t.join(timeout=0.5)
+        except KeyboardInterrupt:
+            print("\n🛑 Interrumpido por el usuario, cerrando...")
+            stop_event.set()
+            for t in threads:
+                t.join()
 
     print("🏁 Fin de la transmisión.")
