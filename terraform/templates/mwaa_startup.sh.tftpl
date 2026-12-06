@@ -1,0 +1,8 @@
+#!/bin/sh
+# MWAA startup script (managed by Terraform). Runs on every Airflow component at boot.
+# Exposes the PlaySynapse lakehouse configuration read by playsynapse/aws.py.
+export AWS_REGION="${aws_region}"
+export S3_BRONZE_BUCKET="${bronze_bucket}"
+export S3_SILVER_BUCKET="${silver_bucket}"
+export S3_GOLD_BUCKET="${gold_bucket}"
+export DELTA_LOCK_TABLE="${delta_lock_table}"

@@ -33,6 +33,26 @@ output "kinesis_gold_stream_arn" {
   value       = aws_kinesis_stream.gold_events.arn
 }
 
+output "stream_dlq_url" {
+  description = "Stream processor dead-letter SQS queue URL (set as STREAM_DLQ_URL)."
+  value       = aws_sqs_queue.stream_dlq.url
+}
+
+output "stream_dlq_arn" {
+  description = "Stream processor dead-letter SQS queue ARN."
+  value       = aws_sqs_queue.stream_dlq.arn
+}
+
+output "stream_dlq_name" {
+  description = "Stream processor dead-letter SQS queue name (set as STREAM_DLQ_NAME)."
+  value       = aws_sqs_queue.stream_dlq.name
+}
+
+output "stream_processor_lambda_name" {
+  description = "Stream processor Lambda function name (null when enable_lambda = false)."
+  value       = try(aws_lambda_function.stream_processor[0].function_name, null)
+}
+
 output "delta_lock_table_name" {
   description = "DynamoDB table used by delta-rs for S3 concurrency locking."
   value       = aws_dynamodb_table.delta_locks.name
@@ -45,4 +65,24 @@ output "iam_role_arns" {
     nba_live_app     = aws_iam_role.nba_live_app.arn
     nba_dashboard    = aws_iam_role.nba_dashboard.arn
   }
+}
+
+output "ecs_cluster_name" {
+  description = "ECS cluster name (null when enable_ecs = false)."
+  value       = try(aws_ecs_cluster.main[0].name, null)
+}
+
+output "ecr_repository_urls" {
+  description = "ECR repository URLs per service (empty when enable_ecs = false)."
+  value       = { for k, repo in aws_ecr_repository.services : k => repo.repository_url }
+}
+
+output "ecs_service_names" {
+  description = "ECS service names per workload (empty when enable_ecs = false)."
+  value       = { for k, svc in aws_ecs_service.services : k => svc.name }
+}
+
+output "mwaa_dags_bucket_name" {
+  description = "MWAA source bucket for DAGs (null when enable_mwaa = false)."
+  value       = try(aws_s3_bucket.mwaa_dags[0].bucket, null)
 }
