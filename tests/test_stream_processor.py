@@ -100,9 +100,93 @@ class TestStreamProcessor(unittest.TestCase):
         }
 
         res = handler(event, None)
-        self.assertEqual(res, {"received": 1, "published": 1})
+        self.assertEqual(res, {"batchItemFailures": []})
         s3.put_object.assert_called_once()
         kinesis.put_records.assert_called_once()
+
+
+TEAMS = {
+    "home_full": "Boston Celtics",
+    "away_full": "Miami Heat",
+    "home_tri": "BOS",
+    "away_tri": "MIA",
+}
+
+
+def _raw_event(action_number: int) -> dict:
+    return {
+        "gameId": "0022400001",
+        "actionNumber": action_number,
+        "period": 4,
+        "clock": "PT01M10.00S",
+        "actionType": "3pt",
+        "shotResult": "Made",
+        "playerName": "Tatum",
+        "teamTricode": "BOS",
+        "scoreHome": 105,
+        "scoreAway": 102,
+        "description": "Tatum 3PT",
+    }
+
+
+class TestPutRecordsRetry(unittest.TestCase):
+    @patch("stream_processor.processor._sleep")
+    @patch("playsynapse.prompt.fetch_team_names", return_value=TEAMS)
+    def test_retries_only_failed_records_then_succeeds(self, _teams, mock_sleep):
+        kinesis = MagicMock()
+        kinesis.put_records.side_effect = [
+            {
+                "FailedRecordCount": 1,
+                "Records": [
+                    {"SequenceNumber": "1", "ShardId": "s"},
+                    {"ErrorCode": "ProvisionedThroughputExceededException"},
+                    {"SequenceNumber": "3", "ShardId": "s"},
+                ],
+            },
+            {"FailedRecordCount": 0, "Records": [{"SequenceNumber": "2", "ShardId": "s"}]},
+        ]
+
+        count = process_records(
+            [_raw_event(1), _raw_event(2), _raw_event(3)],
+            s3_client=MagicMock(),
+            kinesis_client=kinesis,
+            gold_stream="nba-gold-events",
+            bronze_bucket_name="test-bronze",
+        )
+
+        self.assertEqual(count, 3)
+        self.assertEqual(kinesis.put_records.call_count, 2)
+        first = kinesis.put_records.call_args_list[0].kwargs["Records"]
+        retry = kinesis.put_records.call_args_list[1].kwargs["Records"]
+        self.assertEqual(len(first), 3)
+        self.assertEqual(len(retry), 1)
+        self.assertEqual(retry[0], first[1])
+        mock_sleep.assert_called_once_with(0.2)
+
+    @patch("stream_processor.processor._sleep")
+    @patch("playsynapse.prompt.fetch_team_names", return_value=TEAMS)
+    def test_persistent_failure_reports_correct_published_count(self, _teams, mock_sleep):
+        kinesis = MagicMock()
+        ok = {"SequenceNumber": "1", "ShardId": "s"}
+        bad = {"ErrorCode": "InternalFailure"}
+        kinesis.put_records.side_effect = [
+            {"FailedRecordCount": 2, "Records": [ok, bad, bad]},
+            {"FailedRecordCount": 2, "Records": [bad, bad]},
+            {"FailedRecordCount": 1, "Records": [ok, bad]},
+        ]
+
+        count = process_records(
+            [_raw_event(1), _raw_event(2), _raw_event(3)],
+            s3_client=MagicMock(),
+            kinesis_client=kinesis,
+            gold_stream="nba-gold-events",
+            bronze_bucket_name="test-bronze",
+        )
+
+        # 1 ok on attempt 1, 1 ok on attempt 3, 1 never delivered.
+        self.assertEqual(count, 2)
+        self.assertEqual(kinesis.put_records.call_count, 3)
+        self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [0.2, 0.4])
 
 
 if __name__ == "__main__":
