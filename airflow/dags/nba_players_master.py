@@ -5,9 +5,9 @@ Weekly ingestion of current-season NBA player profiles:
     NBA Stats API -> Bronze S3 JSON -> Silver Delta Lake (partitioned by season).
 """
 
-from datetime import datetime
 import json
-from typing import Any, Dict
+from datetime import datetime
+from typing import Dict
 
 import polars as pl
 from airflow.decorators import dag, task

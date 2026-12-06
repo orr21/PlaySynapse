@@ -37,7 +37,7 @@ def result_set_frame(
             continue
         headers = [str(h).lower() for h in result_sets[0].get("headers", [])]
         for values in result_sets[0].get("rowSet", []):
-            record = dict(zip(headers, values))
+            record = dict(zip(headers, values, strict=False))
             for col in passthrough:
                 record[col] = row[col]
             records.append(record)

@@ -5,8 +5,8 @@ Weekly ingestion of current-season NBA team standings & metadata:
     NBA Stats API -> Bronze S3 JSON -> Silver Delta Lake (partitioned by season).
 """
 
-from datetime import datetime
 import json
+from datetime import datetime
 from typing import Dict
 
 import polars as pl

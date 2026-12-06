@@ -1,0 +1,26 @@
+# Everything needed to run the full test suite (`pytest -q`) and lint (`ruff check`).
+# Install with: pip install -r requirements-dev.txt
+-e .
+
+# Data layer (playsynapse.pbp / Delta Lake writers)
+polars==2.2.0
+deltalake==1.7.0
+pyarrow==25.0.1
+boto3>=1.35.0
+requests==2.33.1
+
+# nba_live_app (Gradio + Groq)
+gradio==6.33.0
+groq==1.7.0
+
+# nba_dashboard (the unit tests only cover pure analytics, but the app needs these)
+streamlit==1.68.0
+plotly==7.2.0
+
+# api (FastAPI service)
+fastapi==0.165.2
+uvicorn[standard]==0.55.0
+httpx==0.29.0
+
+# Tooling
+pytest==9.2.0

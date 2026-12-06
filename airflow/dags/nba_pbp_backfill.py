@@ -7,10 +7,10 @@ Constant-memory batched historical play-by-play backfill:
 Designed to be triggered manually with optional DAG run configuration / params.
 """
 
-from concurrent.futures import ThreadPoolExecutor, wait
-from datetime import datetime
 import gc
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 import polars as pl
@@ -113,6 +113,7 @@ def _process_batch(
 
     for gid, (raw, error) in downloads.items():
         if raw is None:
+            print(f"Download failed for {gid}: {error}")
             counts["failed"] += 1
             continue
         try:

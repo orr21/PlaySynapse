@@ -14,3 +14,22 @@ dependencies = [
 
 [tool.setuptools.packages.find]
 include = ["playsynapse*"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+extend-exclude = [".venv", "terraform", "playsynapse.egg-info"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "I"]
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["playsynapse", "stream_processor", "builders", "api"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "nba_dashboard", "nba_live_app"]
+markers = [
+    "integration: requires a running LocalStack",
+]
+addopts = "-m 'not integration'"
