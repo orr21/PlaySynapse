@@ -4,6 +4,7 @@ from typing import Any, Dict, List, Optional
 
 # Ids used across the tests.
 TATUM, BROWN, ADEBAYO, HERRO = 1628369, 1627759, 1628389, 1629639
+WHITE = 1628401  # BOS bench player
 BOS, MIA = "BOS", "MIA"
 
 _PLAYERS = {
@@ -11,6 +12,7 @@ _PLAYERS = {
     BROWN: ("Brown", "J. Brown", BOS),
     ADEBAYO: ("Adebayo", "B. Adebayo", MIA),
     HERRO: ("Herro", "", MIA),  # no initial-form name -> falls back to surname
+    WHITE: ("White", "D. White", BOS),
 }
 
 
