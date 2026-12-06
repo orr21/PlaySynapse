@@ -1,10 +1,46 @@
+# PlaySynapse design system (shared with the live app and the AWS console).
+# Dark is the default; the light section is used when the viewer picks light.
+
 [theme]
 base = "dark"
 primaryColor = "#F5B700"
-backgroundColor = "#0B0E14"
-secondaryBackgroundColor = "#141A24"
-textColor = "#F0F6FC"
-font = "sans serif"
+font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
+headingFont = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
+codeFont = "JetBrains Mono:https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&display=swap"
+headingFontSizes = ["2rem", "1.5rem", "1.2rem", "1.05rem", "1rem", "0.9rem"]
+headingFontWeights = [700, 600, 600, 600, 600, 600]
+metricValueFontSize = "1.75rem"
+metricValueFontWeight = 600
+baseRadius = "12px"
+buttonRadius = "8px"
+showWidgetBorder = true
+paddingTop = "2rem"
+paddingBottom = "4rem"
+linkColor = "#3B82F6"
+blueColor = "#3B82F6"
+greenColor = "#10B981"
+redColor = "#EF4444"
+yellowColor = "#F5B700"
+chartCategoricalColors = ["#F5B700", "#3B82F6", "#10B981", "#EF4444"]
+chartSequentialColors = ["#FDF3C7", "#FCE38A", "#F9CF3C", "#F5B700", "#C28F00", "#8F6B00"]
+
+[theme.dark]
+backgroundColor = "#0A0D12"
+secondaryBackgroundColor = "#11161F"
+textColor = "#E6EDF5"
+borderColor = "#232C3B"
+dataframeBorderColor = "#232C3B"
+dataframeHeaderBackgroundColor = "#171E2A"
+codeBackgroundColor = "#171E2A"
+
+[theme.light]
+backgroundColor = "#F7F8FA"
+secondaryBackgroundColor = "#F1F3F6"
+textColor = "#0F172A"
+borderColor = "#E3E7ED"
+dataframeBorderColor = "#E3E7ED"
+dataframeHeaderBackgroundColor = "#F1F3F6"
+codeBackgroundColor = "#F1F3F6"
 
 [client]
 toolbarMode = "minimal"

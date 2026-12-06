@@ -1,0 +1,237 @@
+name: CD
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+# Never cancel an in-flight release/deploy; queue instead.
+concurrency:
+  group: cd-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish-images:
+    name: Publish ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: write
+      attestations: write
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: airflow
+            context: .
+            dockerfile: airflow/Dockerfile
+          - name: stream-processor
+            context: .
+            dockerfile: stream_processor/Dockerfile
+          - name: api
+            context: .
+            dockerfile: api/Dockerfile
+          - name: nba-dashboard
+            context: ./nba_dashboard
+            dockerfile: nba_dashboard/Dockerfile
+          - name: nba-live-app
+            context: ./nba_live_app
+            dockerfile: nba_live_app/Dockerfile
+          - name: aws-console
+            context: ./aws_console
+            dockerfile: aws_console/Dockerfile
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # metadata-action lowercases the image name, as GHCR requires.
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/playsynapse-${{ matrix.name }}
+          tags: |
+            type=sha
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v3
+        with:
+          subject-name: ghcr.io/${{ github.repository_owner }}/playsynapse-${{ matrix.name }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+  # Deploys to AWS only when the repo variable AWS_DEPLOY_ENABLED is 'true'.
+  # Add required reviewers to the `production` environment to gate it.
+  #
+  # NOTE: Terraform is intentionally NOT applied here. The state is local
+  # (terraform/terraform.tfstate), so CI cannot plan/apply safely. Once a remote
+  # backend exists (S3 + DynamoDB lock, or HCP Terraform), add a `terraform plan`
+  # on PRs and a gated `terraform apply` job in this workflow.
+  deploy-aws:
+    name: Deploy to AWS
+    needs: publish-images
+    if: >-
+      vars.AWS_DEPLOY_ENABLED == 'true' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+      ECR_REGISTRY: ${{ vars.ECR_REGISTRY }}
+      ECR_PREFIX: ${{ vars.BUCKET_PREFIX || 'playsynapse' }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
+
+      - uses: aws-actions/amazon-ecr-login@v2
+
+      - uses: docker/setup-buildx-action@v3
+
+      # ---- ECR images (repos are created by Terraform: <prefix>/<service>) ----
+      - name: Build and push stream_processor
+        if: vars.ECR_REGISTRY != ''
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: stream_processor/Dockerfile
+          push: true
+          provenance: false
+          tags: |
+            ${{ vars.ECR_REGISTRY }}/${{ vars.BUCKET_PREFIX || 'playsynapse' }}/stream_processor:${{ github.sha }}
+            ${{ vars.ECR_REGISTRY }}/${{ vars.BUCKET_PREFIX || 'playsynapse' }}/stream_processor:latest
+          cache-from: type=gha,scope=stream-processor
+          cache-to: type=gha,mode=max,scope=stream-processor
+
+      - name: Build and push nba_live_app
+        if: vars.ECR_REGISTRY != ''
+        uses: docker/build-push-action@v6
+        with:
+          context: ./nba_live_app
+          file: nba_live_app/Dockerfile
+          push: true
+          provenance: false
+          tags: |
+            ${{ vars.ECR_REGISTRY }}/${{ vars.BUCKET_PREFIX || 'playsynapse' }}/nba_live_app:${{ github.sha }}
+            ${{ vars.ECR_REGISTRY }}/${{ vars.BUCKET_PREFIX || 'playsynapse' }}/nba_live_app:latest
+          cache-from: type=gha,scope=nba-live-app
+          cache-to: type=gha,mode=max,scope=nba-live-app
+
+      - name: Build and push nba_dashboard
+        if: vars.ECR_REGISTRY != ''
+        uses: docker/build-push-action@v6
+        with:
+          context: ./nba_dashboard
+          file: nba_dashboard/Dockerfile
+          push: true
+          provenance: false
+          tags: |
+            ${{ vars.ECR_REGISTRY }}/${{ vars.BUCKET_PREFIX || 'playsynapse' }}/nba_dashboard:${{ github.sha }}
+            ${{ vars.ECR_REGISTRY }}/${{ vars.BUCKET_PREFIX || 'playsynapse' }}/nba_dashboard:latest
+          cache-from: type=gha,scope=nba-dashboard
+          cache-to: type=gha,mode=max,scope=nba-dashboard
+
+      # Optional: only when an ECR repository name is configured for the API
+      # (e.g. ECR_API_REPOSITORY=playsynapse/api).
+      - name: Build and push api
+        if: vars.ECR_REGISTRY != '' && vars.ECR_API_REPOSITORY != ''
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: api/Dockerfile
+          push: true
+          provenance: false
+          tags: |
+            ${{ vars.ECR_REGISTRY }}/${{ vars.ECR_API_REPOSITORY }}:${{ github.sha }}
+            ${{ vars.ECR_REGISTRY }}/${{ vars.ECR_API_REPOSITORY }}:latest
+          cache-from: type=gha,scope=api
+          cache-to: type=gha,mode=max,scope=api
+
+      # ---- MWAA DAGs + shared package ----
+      - name: Sync MWAA DAGs
+        if: vars.MWAA_DAGS_BUCKET != ''
+        env:
+          MWAA_DAGS_BUCKET: ${{ vars.MWAA_DAGS_BUCKET }}
+        run: |
+          aws s3 sync airflow/dags "s3://${MWAA_DAGS_BUCKET}/dags/" --delete --exclude '__pycache__/*'
+          aws s3 sync playsynapse "s3://${MWAA_DAGS_BUCKET}/dags/playsynapse/" --delete --exclude '__pycache__/*'
+
+      # ---- ECS ----
+      - name: Force new ECS deployments
+        if: vars.ECS_CLUSTER != '' && vars.ECS_SERVICES != ''
+        env:
+          ECS_CLUSTER: ${{ vars.ECS_CLUSTER }}
+          ECS_SERVICES: ${{ vars.ECS_SERVICES }}
+        run: |
+          services=()
+          IFS=',' read -ra raw <<< "$ECS_SERVICES"
+          for svc in "${raw[@]}"; do
+            svc="$(echo "$svc" | xargs)"
+            [ -z "$svc" ] && continue
+            echo "Forcing new deployment: $svc"
+            aws ecs update-service --cluster "$ECS_CLUSTER" --service "$svc" \
+              --force-new-deployment --no-cli-pager > /dev/null
+            services+=("$svc")
+          done
+          if [ "${#services[@]}" -gt 0 ]; then
+            # `wait services-stable` accepts at most 10 services per call.
+            for ((i = 0; i < ${#services[@]}; i += 10)); do
+              aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "${services[@]:i:10}"
+            done
+          fi
+
+      # ---- Lambda (optional) ----
+      - uses: actions/setup-python@v6
+        if: vars.LAMBDA_FUNCTION_NAME != '' && hashFiles('scripts/build_lambda.sh') != ''
+        with:
+          python-version: "3.12"
+
+      - name: Build and update Lambda
+        if: vars.LAMBDA_FUNCTION_NAME != '' && hashFiles('scripts/build_lambda.sh') != ''
+        env:
+          LAMBDA_FUNCTION_NAME: ${{ vars.LAMBDA_FUNCTION_NAME }}
+        run: |
+          bash scripts/build_lambda.sh
+          aws lambda update-function-code \
+            --function-name "$LAMBDA_FUNCTION_NAME" \
+            --zip-file fileb://dist/stream_processor_lambda.zip \
+            --no-cli-pager > /dev/null
+          aws lambda wait function-updated --function-name "$LAMBDA_FUNCTION_NAME"

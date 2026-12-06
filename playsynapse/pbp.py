@@ -198,6 +198,202 @@ def fetch_player_names(season: Optional[str] = None) -> Optional[pl.DataFrame]:
         return None
 
 
+def _points_value_expr() -> pl.Expr:
+    """Points of a made shot (3/2/1 by action type); needs lower-cased shotresult/actiontype."""
+    made = pl.col("shotresult") == "made"
+    return (
+        pl.when(made & pl.col("actiontype").str.contains("3pt"))
+        .then(3)
+        .when(made & pl.col("actiontype").str.contains("2pt"))
+        .then(2)
+        .when(made & pl.col("actiontype").str.contains("free"))
+        .then(1)
+        .otherwise(0)
+    )
+
+
+# --------------------------------------------------------------------------
+# Plus/minus
+# --------------------------------------------------------------------------
+PLUS_MINUS_SCHEMA = {"game_id": pl.Utf8, "personid": pl.Int64, "plus_minus": pl.Int64}
+
+# Rows whose personid is not necessarily a player on the court.
+_NON_COURT_ACTIONS = {
+    "period", "game", "timeout", "substitution", "ejection", "stoppage", "instantreplay",
+}
+
+
+def _plus_minus_rows(pbp_df: pl.DataFrame) -> pl.DataFrame:
+    """Silver -> slim frame in play order, with the points scored on each row."""
+
+    def opt(name: str, dtype: Any) -> pl.Expr:
+        if name in pbp_df.columns:
+            return pl.col(name).cast(dtype, strict=False).alias(name)
+        return pl.lit(None, dtype=dtype).alias(name)
+
+    slim = pbp_df.select(
+        opt("game_id", pl.Utf8),
+        opt("period", pl.Int64).fill_null(0),
+        opt("actionnumber", pl.Int64),
+        opt("ordernumber", pl.Int64),
+        opt("actiontype", pl.Utf8).str.to_lowercase().fill_null("").alias("actiontype"),
+        opt("subtype", pl.Utf8).str.to_lowercase().fill_null("").alias("sub"),
+        opt("personid", pl.Int64).fill_null(0).alias("pid"),
+        opt("teamtricode", pl.Utf8).fill_null("").alias("team"),
+        opt("assistpersonid", pl.Int64).fill_null(0).alias("assist"),
+        opt("stealpersonid", pl.Int64).fill_null(0).alias("steal"),
+        opt("blockpersonid", pl.Int64).fill_null(0).alias("block"),
+        opt("fouldrawnpersonid", pl.Int64).fill_null(0).alias("drawn"),
+        opt("shotresult", pl.Utf8).str.to_lowercase().fill_null("").alias("shotresult"),
+        opt("scorehome", pl.Int64).alias("score_home"),
+        opt("scoreaway", pl.Int64).alias("score_away"),
+    )
+    # Canonical order: orderNumber when the whole game has it, else actionNumber.
+    slim = slim.with_columns(
+        pl.when(pl.col("ordernumber").is_not_null().all().over("game_id"))
+        .then(pl.col("ordernumber"))
+        .otherwise(pl.col("actionnumber"))
+        .alias("_order")
+    ).sort(["game_id", "period", "_order", "actionnumber"], maintain_order=True)
+
+    # Points per row: cumulative-score delta; made-shot values if the game has no score.
+    total = (
+        pl.col("score_home").forward_fill().over("game_id").fill_null(0)
+        + pl.col("score_away").forward_fill().over("game_id").fill_null(0)
+    )
+    has_scores = pl.col("score_home").is_not_null().any().over("game_id")
+    return (
+        slim.with_columns(total.alias("_total"))
+        .with_columns(
+            (pl.col("_total") - pl.col("_total").shift(1).over("game_id").fill_null(0))
+            .alias("_delta")
+        )
+        .with_columns(
+            pl.when(has_scores)
+            .then(pl.col("_delta"))
+            .otherwise(_points_value_expr())
+            .alias("points")
+        )
+    )
+
+
+def _is_technical_foul(row: Dict[str, Any]) -> bool:
+    return row["actiontype"] == "foul" and "tech" in row["sub"]
+
+
+def _court_participants(row: Dict[str, Any], person_team: Dict[int, str], teams: list):
+    """(personid, team) of every player this row proves to be on the court."""
+    if row["actiontype"] in _NON_COURT_ACTIONS or _is_technical_foul(row):
+        return
+    own = row["team"]
+    other = next((t for t in teams if t != own), "")
+    if row["pid"]:
+        yield row["pid"], own
+    if row["assist"]:
+        yield row["assist"], own
+    for key in ("steal", "block", "drawn"):
+        if row[key]:
+            yield row[key], person_team.get(row[key]) or other
+
+
+def _game_plus_minus(rows: list) -> Dict[int, int]:
+    """Plus/minus per player of one game (rows already in play order)."""
+    teams: list = []
+    person_team: Dict[int, str] = {}
+    for row in rows:
+        team = row["team"]
+        if team and team not in teams:
+            teams.append(team)
+        if team and row["pid"] and not _is_technical_foul(row):
+            if row["actiontype"] not in ("timeout", "period", "game"):
+                person_team.setdefault(row["pid"], team)
+    for row in rows:  # sub rows without a team code: use the player's known team
+        if not row["team"] and row["pid"]:
+            row["team"] = person_team.get(row["pid"], "")
+
+    plus_minus: Dict[int, int] = {}
+    carried: Dict[str, set] = {}  # lineup in effect at the end of the previous period
+    periods: Dict[int, list] = {}
+    for row in rows:
+        periods.setdefault(row["period"], []).append(row)
+
+    for period_rows in periods.values():
+        # NBA play-by-play never lists the starters: they are the players seen
+        # (any action, or being subbed out) before their first sub-in.
+        entered: set = set()
+        starters: Dict[str, set] = {t: set() for t in teams}
+        for row in period_rows:
+            if row["actiontype"] == "substitution":
+                if row["team"] in starters and row["pid"]:
+                    if row["sub"] == "out" and row["pid"] not in entered:
+                        starters[row["team"]].add(row["pid"])
+                    elif row["sub"] == "in":
+                        entered.add(row["pid"])
+                continue
+            for pid, team in _court_participants(row, person_team, teams):
+                if team in starters and pid not in entered:
+                    starters[team].add(pid)
+        # Starters who never show up in the period (e.g. a quiet OT) are still
+        # the previous period's players, minus anyone who had to come in.
+        for team in teams:
+            missing = 5 - len(starters[team])
+            if missing > 0:
+                pool = sorted(carried.get(team, set()) - starters[team] - entered)
+                starters[team].update(pool[:missing])
+
+        court = {t: set(starters[t]) for t in teams}
+        for team in teams:
+            for pid in court[team]:
+                plus_minus.setdefault(pid, 0)
+        for row in period_rows:
+            team = row["team"]
+            if team not in court:
+                continue
+            if row["actiontype"] == "substitution":
+                if row["sub"] == "out":
+                    court[team].discard(row["pid"])
+                elif row["sub"] == "in" and row["pid"]:
+                    court[team].add(row["pid"])
+                    plus_minus.setdefault(row["pid"], 0)
+                continue
+            points = row["points"]
+            if not points:
+                continue
+            for pid in court[team]:
+                plus_minus[pid] += points
+            for other in teams:
+                if other != team:
+                    for pid in court[other]:
+                        plus_minus[pid] -= points
+        carried = {t: set(court[t]) for t in teams}
+    return plus_minus
+
+
+def compute_plus_minus(pbp_df: pl.DataFrame) -> pl.DataFrame:
+    """
+    Per-player-per-game plus/minus from Silver PBP.
+
+    Sums, for every point scored while a player is on the court, +points if
+    his team scored and -points otherwise. Lineups are rebuilt from the
+    substitution events (starters of each period are inferred, see
+    ``_game_plus_minus``); events are applied strictly in play order, so a
+    substitution between two free throws affects the second one.
+
+    Returns:
+        Frame ``game_id, personid, plus_minus`` (PLUS_MINUS_SCHEMA); players
+        never seen on the court are absent.
+    """
+    if pbp_df.height == 0:
+        return pl.DataFrame(schema=PLUS_MINUS_SCHEMA)
+
+    out = []
+    for game in _plus_minus_rows(pbp_df).partition_by("game_id", maintain_order=True):
+        game_id = game["game_id"][0]
+        for pid, value in _game_plus_minus(game.to_dicts()).items():
+            out.append((game_id, pid, value))
+    return pl.DataFrame(out, schema=PLUS_MINUS_SCHEMA, orient="row")
+
+
 # --------------------------------------------------------------------------
 # Gold aggregation
 # --------------------------------------------------------------------------
@@ -246,25 +442,7 @@ def aggregate_gold(
             pl.col("shotresult").str.to_lowercase().fill_null(""),
             _game_date_expr(pbp_df),
         ]
-    ).with_columns(
-        pl.when(
-            (pl.col("shotresult") == "made")
-            & (pl.col("actiontype").str.contains("3pt"))
-        )
-        .then(3)
-        .when(
-            (pl.col("shotresult") == "made")
-            & (pl.col("actiontype").str.contains("2pt"))
-        )
-        .then(2)
-        .when(
-            (pl.col("shotresult") == "made")
-            & (pl.col("actiontype").str.contains("free"))
-        )
-        .then(1)
-        .otherwise(0)
-        .alias("points_value")
-    )
+    ).with_columns(_points_value_expr().alias("points_value"))
 
     stats_main = (
         df.filter(pl.col("personid") != 0)
@@ -370,14 +548,16 @@ def aggregate_gold(
         .join(game_opponents, on="game_id")
     )
 
-    final_df = stats.join(meta, on="game_id")
+    final_df = stats.join(meta, on="game_id").join(
+        compute_plus_minus(pbp_df), on=["game_id", "personid"], how="left"
+    )
 
     final_df = final_df.with_columns(
         [
             (pl.col("fgm") / pl.col("fga")).fill_nan(0).alias("pct_fg"),
             (pl.col("ftm") / pl.col("fta")).fill_nan(0).alias("pct_ft"),
             (pl.col("3pm") / pl.col("3pa")).fill_nan(0).alias("pct_3"),
-            pl.lit(0).alias("plus_minus"),
+            pl.col("plus_minus").fill_null(0),
             pl.col("teams")
             .list.set_difference(pl.concat_list("teamtricode"))
             .list.first()

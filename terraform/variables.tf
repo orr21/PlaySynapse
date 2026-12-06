@@ -46,6 +46,18 @@ variable "enable_ecs" {
   default     = false
 }
 
+variable "enable_lambda" {
+  description = "Run the stream processor as a Kinesis-triggered AWS Lambda INSTEAD of the ECS Fargate stream_processor service (real AWS only). When true, the ECS stream_processor ECR repo/task/service are not created so only one consumer runs; the other ECS services (live app, dashboard) are unaffected. Build the package first with scripts/build_lambda.sh."
+  type        = bool
+  default     = false
+}
+
+variable "lambda_package_path" {
+  description = "Path (relative to the Terraform working directory) of the stream processor Lambda zip built by scripts/build_lambda.sh."
+  type        = string
+  default     = "../dist/stream_processor_lambda.zip"
+}
+
 variable "bedrock_model_id" {
   description = "Amazon Bedrock foundation model ID for live AI narration."
   type        = string
@@ -60,6 +72,24 @@ variable "vpc_id" {
 
 variable "private_subnet_ids" {
   description = "Two private subnet IDs in different AZs for Amazon MWAA."
+  type        = list(string)
+  default     = []
+}
+
+variable "ecs_subnet_ids" {
+  description = "Subnet IDs where ECS Fargate tasks run (when enable_ecs is true)."
+  type        = list(string)
+  default     = []
+}
+
+variable "ecs_assign_public_ip" {
+  description = "Assign a public IP to ECS tasks (required in public subnets without a NAT gateway)."
+  type        = bool
+  default     = false
+}
+
+variable "ecs_ingress_cidrs" {
+  description = "CIDR blocks allowed to reach the web UIs (ports 7860 and 8501)."
   type        = list(string)
   default     = []
 }

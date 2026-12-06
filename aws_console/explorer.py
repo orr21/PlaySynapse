@@ -1,5 +1,5 @@
 """
-Pure boto3 helpers for inspecting S3, Kinesis, DynamoDB, and IAM resources.
+Pure boto3 helpers for inspecting S3, Kinesis, SQS, DynamoDB, and IAM resources.
 Kept free of Streamlit imports so every helper can be unit-tested cleanly.
 """
 
@@ -78,6 +78,72 @@ def list_objects(
             }
         )
     return items
+
+
+def list_prefix(
+    s3_client: Any, bucket: str, prefix: str = "", max_keys: int = 500
+) -> Dict[str, List[Any]]:
+    """Lists one folder level (Delimiter='/'): child prefixes and objects directly under ``prefix``."""
+    kwargs: Dict[str, Any] = {"Bucket": bucket, "Delimiter": "/", "MaxKeys": max_keys}
+    if prefix:
+        kwargs["Prefix"] = prefix
+    resp = s3_client.list_objects_v2(**kwargs)
+    folders = [p["Prefix"] for p in resp.get("CommonPrefixes", [])]
+    files = []
+    for obj in resp.get("Contents", []):
+        if obj["Key"] == prefix:
+            continue
+        lm = obj.get("LastModified")
+        files.append(
+            {
+                "key": obj["Key"],
+                "size_bytes": int(obj.get("Size", 0)),
+                "last_modified": lm if hasattr(lm, "isoformat") else None,
+            }
+        )
+    return {"folders": folders, "files": files}
+
+
+def bucket_stats(s3_client: Any, bucket: str, max_objects: int = 5000) -> Dict[str, Any]:
+    """Counts objects and total bytes in a bucket (capped at ``max_objects``)."""
+    count = 0
+    total = 0
+    token = None
+    truncated = False
+    while True:
+        kwargs: Dict[str, Any] = {"Bucket": bucket, "MaxKeys": 1000}
+        if token:
+            kwargs["ContinuationToken"] = token
+        resp = s3_client.list_objects_v2(**kwargs)
+        for obj in resp.get("Contents", []):
+            count += 1
+            total += int(obj.get("Size", 0))
+        if count >= max_objects and resp.get("IsTruncated"):
+            truncated = True
+            break
+        if not resp.get("IsTruncated"):
+            break
+        token = resp.get("NextContinuationToken")
+    return {"objects": count, "size_bytes": total, "truncated": truncated}
+
+
+def medallion_layer(bucket_name: str) -> str:
+    """Maps a bucket name to its Medallion layer (bronze/silver/gold/other)."""
+    lowered = bucket_name.lower()
+    for layer in ("bronze", "silver", "gold"):
+        if layer in lowered:
+            return layer
+    return "other"
+
+
+def humanize_bytes(num: float) -> str:
+    """Formats a byte count like '1.5 MiB'."""
+    value = float(num)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if abs(value) < 1024 or unit == "TiB":
+            return f"{int(value)} B" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} TiB"
 
 
 def preview_object(
@@ -221,6 +287,85 @@ def peek_stream_records(
                 break
 
     return collected[-limit:][::-1]
+
+
+# --------------------------------------------------------------------------
+# Amazon SQS (incl. the stream dead-letter queue)
+# --------------------------------------------------------------------------
+def list_queues(sqs_client: Any) -> List[Dict[str, Any]]:
+    """Lists SQS queues with approximate visible / in-flight / delayed message counts."""
+    urls = sqs_client.list_queues().get("QueueUrls", []) or []
+    queues = []
+    for url in urls:
+        attrs: Dict[str, Any] = {}
+        try:
+            attrs = sqs_client.get_queue_attributes(
+                QueueUrl=url, AttributeNames=["All"]
+            ).get("Attributes", {})
+        except Exception:
+            pass
+
+        def _count(key: str, attrs: Dict[str, Any] = attrs) -> int:
+            try:
+                return int(attrs.get(key, 0))
+            except (TypeError, ValueError):
+                return 0
+
+        queues.append(
+            {
+                "name": url.rstrip("/").rsplit("/", 1)[-1],
+                "url": url,
+                "visible": _count("ApproximateNumberOfMessages"),
+                "in_flight": _count("ApproximateNumberOfMessagesNotVisible"),
+                "delayed": _count("ApproximateNumberOfMessagesDelayed"),
+            }
+        )
+    return sorted(queues, key=lambda q: q["name"])
+
+
+def peek_queue_messages(
+    sqs_client: Any, queue_url: str, max_messages: int = 10
+) -> List[Dict[str, Any]]:
+    """
+    Non-destructively reads up to ``max_messages`` (<=10) messages: each received
+    message is immediately made visible again via change_message_visibility(0).
+    JSON bodies are parsed; DLQ envelope fields are lifted to the top level.
+    """
+    resp = sqs_client.receive_message(
+        QueueUrl=queue_url,
+        MaxNumberOfMessages=max(1, min(int(max_messages), 10)),
+        VisibilityTimeout=1,
+        WaitTimeSeconds=0,
+        AttributeNames=["All"],
+    )
+    out: List[Dict[str, Any]] = []
+    for msg in resp.get("Messages", []):
+        handle = msg.get("ReceiptHandle")
+        if handle:
+            try:
+                sqs_client.change_message_visibility(
+                    QueueUrl=queue_url, ReceiptHandle=handle, VisibilityTimeout=0
+                )
+            except Exception:
+                pass
+        body_raw = msg.get("Body", "")
+        try:
+            body: Any = json.loads(body_raw)
+        except (TypeError, ValueError):
+            body = body_raw
+        envelope = body if isinstance(body, dict) else {}
+        out.append(
+            {
+                "message_id": msg.get("MessageId", ""),
+                "reason": envelope.get("reason"),
+                "stage": envelope.get("stage"),
+                "source": envelope.get("source"),
+                "failed_at": envelope.get("failed_at"),
+                "payload": envelope.get("payload", body),
+                "body": body,
+            }
+        )
+    return out
 
 
 # --------------------------------------------------------------------------

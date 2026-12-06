@@ -37,6 +37,15 @@ data "aws_iam_policy_document" "stream_processor" {
   }
 
   statement {
+    sid = "WriteStreamDlq"
+    actions = [
+      "sqs:SendMessage",
+      "sqs:GetQueueUrl",
+    ]
+    resources = [aws_sqs_queue.stream_dlq.arn]
+  }
+
+  statement {
     sid = "ArchiveBronzeS3"
     actions = [
       "s3:PutObject",

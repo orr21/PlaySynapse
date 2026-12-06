@@ -12,19 +12,24 @@ import threading
 import time
 from collections import deque
 from datetime import datetime
-from typing import Any, Deque, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 
 import boto3
-from botocore.exceptions import ClientError
 import gradio as gr
+from botocore.exceptions import ClientError
 from groq import Groq
-
+from theme import build_theme
 from ui import (
     CUSTOM_CSS,
+    PlayEntry,
+    compute_score_run,
     format_period,
+    render_empty_state,
     render_feed,
+    render_no_game_state,
     render_play_by_play,
     render_scoreboard,
+    render_section_title,
     render_status_bar,
 )
 
@@ -45,6 +50,10 @@ MAX_LOGS = 50
 MAX_PLAY_LOGS = 40
 KINESIS_POLL_SECONDS = 1.0
 KINESIS_RETRY_SECONDS = 5.0
+DEFAULT_NARRATION_INTERVAL_SECONDS = 6.0
+UI_REFRESH_SECONDS = 2.0
+# Up to this many live games the selector is a segmented radio; above it, a dropdown.
+MAX_RADIO_GAMES = 4
 
 FALLBACK_COMMENTARY = "¡Daimiel, algo pasa en la centralita!"
 
@@ -111,18 +120,19 @@ def get_bedrock_client() -> Any:
 
 
 class SharedState:
-    """Thread-safe state for sharing data between Kinesis consumer and UI."""
+    """Thread-safe state shared by the Kinesis consumer, the narrator worker and the UI."""
 
     def __init__(self):
         self.game_list: Dict[str, str] = {}
         self.pending_events: Dict[str, Deque[Dict[str, Any]]] = {}
         self.visual_logs: Dict[str, List[Tuple[str, str, str, str]]] = {}
-        self.play_logs: Dict[str, List[Tuple[str, str, str, str]]] = {}
+        self.play_logs: Dict[str, List[PlayEntry]] = {}
         self.current_scores: Dict[str, str] = {}
         self.current_clock: Dict[str, Tuple[Any, str]] = {}
         self.last_plays: Dict[str, str] = {}
         self.game_histories: Dict[str, List[str]] = {}
         self.narrating: Set[str] = set()
+        self.paused_games: Set[str] = set()
         self.stream_connected: bool = False
         self.lock = threading.Lock()
 
@@ -200,6 +210,13 @@ def _decode_message(raw: bytes) -> Optional[Dict[str, Any]]:
     return value if isinstance(value, dict) else None
 
 
+def _opt_int(value: Any) -> Optional[int]:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _ingest_event(ev: Dict[str, Any]) -> None:
     g_id = ev.get("game_id")
     if not g_id:
@@ -219,19 +236,57 @@ def _ingest_event(ev: Dict[str, Any]) -> None:
         if desc:
             state.last_plays[g_id] = desc
             p_logs = state.play_logs.setdefault(g_id, [])
-            p_logs.insert(0, (hora_sys, nba_clock, score, desc))
+            p_logs.insert(
+                0,
+                PlayEntry(
+                    time=hora_sys,
+                    nba_clock=nba_clock,
+                    score=score,
+                    desc=desc,
+                    action_type=ev.get("action_type"),
+                    sub_type=ev.get("sub_type"),
+                    shot_result=ev.get("shot_result"),
+                    team_tricode=ev.get("team_tricode"),
+                    player_name=ev.get("player_name"),
+                    score_home=_opt_int(ev.get("score_home")),
+                    score_away=_opt_int(ev.get("score_away")),
+                    home_tricode=ev.get("home_tricode"),
+                    away_tricode=ev.get("away_tricode"),
+                ),
+            )
             del p_logs[MAX_PLAY_LOGS:]
         state.pending_events.setdefault(
             g_id, deque(maxlen=MAX_PENDING_EVENTS)
         ).append(ev)
 
 
-def kinesis_worker() -> None:
-    """Background thread that consumes enriched events from Amazon Kinesis."""
+
+
+def _sleep(stop_event: Optional[threading.Event], seconds: float) -> None:
+    """Sleeps, waking early if the optional stop event is set."""
+    if stop_event is not None:
+        stop_event.wait(seconds)
+    else:
+        time.sleep(seconds)
+
+
+def kinesis_worker(
+    client_factory: Optional[Callable[[], Any]] = None,
+    stop_event: Optional[threading.Event] = None,
+) -> None:
+    """
+    Background thread that consumes enriched events from Amazon Kinesis.
+
+    The boto3 client is created once and only recreated after an error.
+    ``client_factory`` and ``stop_event`` exist so tests can drive the loop.
+    """
+    factory = client_factory or make_kinesis_client
+    client: Any = None
     shard_iterators: Dict[str, str] = {}
-    while True:
+    while stop_event is None or not stop_event.is_set():
         try:
-            client = make_kinesis_client()
+            if client is None:
+                client = factory()
             if not shard_iterators:
                 resp = client.list_shards(StreamName=KINESIS_GOLD_STREAM)
                 for shard in resp.get("Shards", []):
@@ -245,7 +300,7 @@ def kinesis_worker() -> None:
                 if not shard_iterators:
                     with state.lock:
                         state.stream_connected = False
-                    time.sleep(KINESIS_RETRY_SECONDS)
+                    _sleep(stop_event, KINESIS_RETRY_SECONDS)
                     continue
                 with state.lock:
                     state.stream_connected = True
@@ -289,17 +344,119 @@ def kinesis_worker() -> None:
                         _ingest_event(ev)
 
             if not had_records:
-                time.sleep(KINESIS_POLL_SECONDS)
+                _sleep(stop_event, KINESIS_POLL_SECONDS)
 
         except Exception as e:
             with state.lock:
                 state.stream_connected = False
             shard_iterators.clear()
+            client = None
             print(
                 f"Error Kinesis: {e}. Reintentando en {KINESIS_RETRY_SECONDS}s...",
                 flush=True,
             )
-            time.sleep(KINESIS_RETRY_SECONDS)
+            _sleep(stop_event, KINESIS_RETRY_SECONDS)
+
+
+# --- Narrator worker (LLM calls live here, never in the UI tick) ---------------------
+
+
+def get_narration_interval() -> float:
+    """Seconds between narration passes (env NARRATION_INTERVAL_SECONDS, default 6)."""
+    raw = os.getenv("NARRATION_INTERVAL_SECONDS", "").strip()
+    try:
+        value = float(raw) if raw else DEFAULT_NARRATION_INTERVAL_SECONDS
+    except ValueError:
+        return DEFAULT_NARRATION_INTERVAL_SECONDS
+    return value if value > 0 else DEFAULT_NARRATION_INTERVAL_SECONDS
+
+
+def narrate_game(
+    game_id: str, llm_fn: Optional[Callable[..., str]] = None
+) -> bool:
+    """
+    Drains the pending events of one game and writes a commentary entry for them.
+
+    Returns True when an LLM pass ran. Does nothing if the game is paused, already
+    being narrated, or has no pending events. The LLM call happens outside the lock.
+    """
+    llm = llm_fn or get_montes_commentary
+    with state.lock:
+        if game_id in state.paused_games or game_id in state.narrating:
+            return False
+        queue = state.pending_events.get(game_id)
+        if not queue:
+            return False
+        events = list(queue)
+        queue.clear()
+        history = list(state.game_histories.get(game_id, []))
+        state.narrating.add(game_id)
+
+    try:
+        llm_inputs = [e["ai_input"] for e in events if e.get("ai_input")]
+        if not llm_inputs:
+            return False
+        narration = llm("\n---\n".join(llm_inputs[-MAX_LLM_EVENTS:]), game_history=history)
+
+        last_ev = events[-1]
+        score = str(last_ev.get("score_display") or "0-0")
+        nba_clock = f"{format_period(last_ev.get('period'))} · {last_ev.get('clock') or '00:00'}"
+        hora_sys = datetime.now().strftime("%H:%M:%S")
+
+        with state.lock:
+            if narration != FALLBACK_COMMENTARY:
+                # Fallback text must not pollute the LLM's context window.
+                game_history = state.game_histories.setdefault(game_id, [])
+                game_history.append(narration)
+                del game_history[:-MAX_HISTORY]
+            logs = state.visual_logs.setdefault(game_id, [])
+            logs.insert(0, (hora_sys, nba_clock, score, narration))
+            del logs[MAX_LOGS:]
+        return True
+    except Exception as exc:
+        print(f"Error narrando {game_id}: {exc}", flush=True)
+        return False
+    finally:
+        with state.lock:
+            state.narrating.discard(game_id)
+
+
+def narrate_pending_games(llm_fn: Optional[Callable[..., str]] = None) -> int:
+    """One narrator pass over every known game. Returns how many games were narrated."""
+    with state.lock:
+        game_ids = list(state.game_list.keys())
+    return sum(1 for gid in game_ids if narrate_game(gid, llm_fn=llm_fn))
+
+
+def narrator_worker(
+    interval: Optional[float] = None,
+    stop_event: Optional[threading.Event] = None,
+    llm_fn: Optional[Callable[..., str]] = None,
+    max_cycles: Optional[int] = None,
+) -> None:
+    """
+    Background thread: every ``interval`` seconds narrate each active game.
+    ``max_cycles`` and ``stop_event`` let tests bound the loop.
+    """
+    wait = get_narration_interval() if interval is None else interval
+    cycles = 0
+    while (stop_event is None or not stop_event.is_set()) and (
+        max_cycles is None or cycles < max_cycles
+    ):
+        try:
+            narrate_pending_games(llm_fn=llm_fn)
+        except Exception as exc:
+            print(f"Error en narrador: {exc}", flush=True)
+        cycles += 1
+        _sleep(stop_event, wait)
+
+
+# --- UI (read-only snapshots of state; never calls the LLM) ---------------------------
+
+
+def _llm_enabled() -> bool:
+    provider = os.getenv("LLM_PROVIDER", LLM_PROVIDER).strip().lower()
+    return True if provider == "bedrock" else bool(os.environ.get("GROQ_API_KEY"))
 
 
 def _snapshot_status(paused: bool) -> str:
@@ -307,85 +464,36 @@ def _snapshot_status(paused: bool) -> str:
         stream_ok = state.stream_connected
         active_games = len(state.game_list)
     provider = os.getenv("LLM_PROVIDER", LLM_PROVIDER).strip().lower()
-    llm_ok = True if provider == "bedrock" else bool(os.environ.get("GROQ_API_KEY"))
     return render_status_bar(
         stream_connected=stream_ok,
         active_games=active_games,
-        llm_enabled=llm_ok,
+        llm_enabled=_llm_enabled(),
         paused=paused,
         llm_provider=provider,
     )
 
 
-def refresh_interface(
-    game_id: Optional[str], paused: bool = False
-) -> Tuple[str, str, str, str]:
-    """
-    Updates the UI with the latest events for the selected game.
-    """
-    status_html = _snapshot_status(paused=paused)
-
+def render_game_panels(game_id: Optional[str]) -> Tuple[str, str, str, str]:
+    """Returns (status, scoreboard, feed, play-by-play) HTML for a game from current state."""
     if not game_id:
         return (
-            status_html,
+            _snapshot_status(paused=False),
             render_scoreboard("ESPERANDO PARTIDO", is_live=False),
-            "<div class='ps-empty-card'>Selecciona un partido en el desplegable superior para comenzar la retransmisión.</div>",
-            "<div class='ps-empty-card'>Esperando partido seleccionado...</div>",
+            render_no_game_state(),
+            render_empty_state("Sin jugadas todavía", "La línea de tiempo se rellenará en cuanto llegue el primer evento."),
         )
-
-    events: List[Dict[str, Any]] = []
-    history: List[str] = []
 
     with state.lock:
         game_name = state.game_list.get(game_id, game_id)
-        if not paused and game_id not in state.narrating:
-            queue = state.pending_events.get(game_id)
-            if queue:
-                events = list(queue)
-                queue.clear()
-                history = list(state.game_histories.get(game_id, []))
-                state.narrating.add(game_id)
-
-    if events:
-        try:
-            llm_inputs = [e["ai_input"] for e in events if e.get("ai_input")]
-            narration = None
-            if llm_inputs:
-                narration = get_montes_commentary(
-                    "\n---\n".join(llm_inputs[-MAX_LLM_EVENTS:]),
-                    game_history=history,
-                )
-
-            last_ev = events[-1]
-            score = str(last_ev.get("score_display") or "0-0")
-            period = last_ev.get("period")
-            clock = str(last_ev.get("clock") or "00:00")
-            hora_sys = datetime.now().strftime("%H:%M:%S")
-            nba_clock = f"{format_period(period)} · {clock}"
-
-            with state.lock:
-                state.current_scores[game_id] = score
-                state.current_clock[game_id] = (period, clock)
-                if narration is not None:
-                    game_history = state.game_histories.setdefault(game_id, [])
-                    game_history.append(narration)
-                    del game_history[:-MAX_HISTORY]
-
-                    logs = state.visual_logs.setdefault(game_id, [])
-                    logs.insert(0, (hora_sys, nba_clock, score, narration))
-                    del logs[MAX_LOGS:]
-        finally:
-            with state.lock:
-                state.narrating.discard(game_id)
-
-    with state.lock:
+        paused = game_id in state.paused_games
         score = state.current_scores.get(game_id, "CONECTANDO...")
         period, clock = state.current_clock.get(game_id, (None, None))
         last_play = state.last_plays.get(game_id)
         logs = list(state.visual_logs.get(game_id, []))
         plays = list(state.play_logs.get(game_id, []))
-        is_live = game_id in state.current_scores and not paused
+        is_live = game_id in state.current_scores
 
+    run = compute_score_run(plays)
     return (
         _snapshot_status(paused=paused),
         render_scoreboard(
@@ -393,110 +501,177 @@ def refresh_interface(
             period=period,
             clock=clock,
             last_play=last_play,
-            is_live=is_live,
+            is_live=is_live and not paused,
+            paused=paused,
+            run=run,
+            last_play_kind=plays[0].kind if plays else None,
         ),
         render_feed(logs, game_name),
         render_play_by_play(plays, game_name),
     )
 
 
-def clear_game_feed(
-    game_id: Optional[str], paused: bool = False
-) -> Tuple[str, str, str, str]:
-    """Clears the rendered commentary and play-by-play history for the active game."""
-    if game_id:
-        with state.lock:
-            state.visual_logs.pop(game_id, None)
-            state.play_logs.pop(game_id, None)
-    return refresh_interface(game_id, paused=paused)
-
-
-def update_dropdown(current: Optional[str] = None) -> Any:
-    """Refreshes the dropdown choices as (name, game_id) tuples."""
+def _game_choices() -> List[Tuple[str, str]]:
     with state.lock:
-        choices = [(name, gid) for gid, name in state.game_list.items()]
-    return gr.update(choices=choices, value=current)
+        return [(name, gid) for gid, name in state.game_list.items()]
+
+
+def render_all(
+    selected: Optional[str],
+    sig: Any,
+    prev_selected: Optional[str] = None,
+) -> Tuple[Any, ...]:
+    """
+    Builds every output of the live view for ``selected`` (auto-selecting the first
+    game when nothing valid is selected). Selector / pause-button updates are only
+    sent when their signature changed, so open dropdowns are not disturbed by ticks.
+
+    Output order: selected, signature, radio, dropdown, pause button, status,
+    scoreboard, feed, play-by-play.
+    """
+    choices = _game_choices()
+    ids = [gid for _, gid in choices]
+    if selected not in ids:
+        selected = ids[0] if ids else None
+    with state.lock:
+        paused = selected in state.paused_games if selected else False
+
+    new_sig = (tuple(choices), selected, paused)
+    if new_sig != sig:
+        n = len(choices)
+        radio_u: Any = gr.update(choices=choices, value=selected, visible=0 < n <= MAX_RADIO_GAMES)
+        dropdown_u: Any = gr.update(choices=choices, value=selected, visible=n > MAX_RADIO_GAMES)
+        pause_u: Any = gr.update(
+            value="▶ Reanudar" if paused else "⏸ Pausar",
+            interactive=bool(selected),
+        )
+    else:
+        radio_u = dropdown_u = pause_u = gr.skip()
+
+    status, scoreboard, feed, pbp = render_game_panels(selected)
+    return (
+        selected if selected != prev_selected else gr.skip(),
+        new_sig if new_sig != sig else gr.skip(),
+        radio_u,
+        dropdown_u,
+        pause_u,
+        status,
+        scoreboard,
+        feed,
+        pbp,
+    )
+
+
+def tick(selected: Optional[str], sig: Any) -> Tuple[Any, ...]:
+    """Periodic UI refresh: pure state read, safe to call every second or two."""
+    return render_all(selected, sig, prev_selected=selected)
+
+
+def select_game(game_id: Optional[str], sig: Any) -> Tuple[Any, ...]:
+    """User picked a game in the radio list or dropdown."""
+    return render_all(game_id, None)
+
+
+def toggle_pause(selected: Optional[str], sig: Any) -> Tuple[Any, ...]:
+    """Pauses/resumes narration of the selected game (events keep accumulating)."""
+    if selected:
+        with state.lock:
+            if selected in state.paused_games:
+                state.paused_games.discard(selected)
+            else:
+                state.paused_games.add(selected)
+    return render_all(selected, sig, prev_selected=selected)
+
+
+def clear_game_feed(selected: Optional[str], sig: Any) -> Tuple[Any, ...]:
+    """Clears the rendered commentary, history and play-by-play of the selected game."""
+    if selected:
+        with state.lock:
+            state.visual_logs.pop(selected, None)
+            state.play_logs.pop(selected, None)
+            state.game_histories.pop(selected, None)
+            state.last_plays.pop(selected, None)
+            queue = state.pending_events.get(selected)
+            if queue:
+                queue.clear()
+    return render_all(selected, sig, prev_selected=selected)
 
 
 def build_demo() -> gr.Blocks:
     """Constructs the Gradio Blocks application."""
     with gr.Blocks(title="NBA AI Live · PlaySynapse") as demo:
-        with gr.Column(elem_classes="ps-live-shell"):
-            gr.HTML(
-                """
-                <div class="ps-live-header">
-                    <h1 class="ps-live-title">🏀 NBA AI LIVE · EL CLUB DE LOS JUGONES</h1>
-                    <p class="ps-live-sub">Amazon Kinesis Streaming &amp; Narración Generativa (Groq / Bedrock)</p>
-                </div>
-                """
-            )
+        selected_state = gr.State(None)
+        sig_state = gr.State(None)
 
+        with gr.Column(elem_classes="ps-live-shell"):
             status_bar = gr.HTML(value=_snapshot_status(paused=False))
 
-            with gr.Row():
-                game_selector = gr.Dropdown(
+            with gr.Row(elem_classes="ps-selector-row"):
+                game_radio = gr.Radio(
                     choices=[],
-                    label="Sintonizar Partido",
-                    scale=4,
+                    show_label=False,
+                    container=False,
+                    visible=False,
+                    scale=8,
+                    elem_classes="ps-game-radio",
                 )
-                pause_toggle = gr.Checkbox(
-                    label="⏸️ Pausar",
-                    value=False,
-                    scale=1,
+                game_dropdown = gr.Dropdown(
+                    choices=[],
+                    label="Sintonizar partido",
+                    visible=False,
+                    scale=8,
+                    elem_classes="ps-game-dropdown",
                 )
-                refresh_btn = gr.Button(
-                    "🔄 Actualizar", variant="secondary", scale=1
+                pause_btn = gr.Button(
+                    "⏸ Pausar", size="sm", scale=0, min_width=120, interactive=False
                 )
-                clear_btn = gr.Button(
-                    "🗑️ Limpiar", variant="secondary", scale=1
-                )
+                clear_btn = gr.Button("🗑 Limpiar", size="sm", scale=0, min_width=120)
 
             scoreboard = gr.HTML(
                 value=render_scoreboard("ESPERANDO PARTIDO", is_live=False)
             )
 
-            with gr.Row():
-                with gr.Column(scale=7):
-                    gr.Markdown("### 🎙️ Narración en Directo")
-                    feed = gr.HTML(
-                        value="<div class='ps-empty-card'>Selecciona un partido en el desplegable superior para comenzar la retransmisión.</div>"
-                    )
-                with gr.Column(scale=4):
-                    gr.Markdown("### ⚡ Play-by-Play")
-                    pbp_feed = gr.HTML(
-                        value="<div class='ps-empty-card'>Esperando partido seleccionado...</div>"
-                    )
+            with gr.Row(equal_height=False):
+                with gr.Column(scale=7, min_width=320):
+                    gr.HTML(render_section_title("🎙️", "Narración"))
+                    feed = gr.HTML(value=render_no_game_state())
+                with gr.Column(scale=5, min_width=320):
+                    gr.HTML(render_section_title("⚡", "Jugada a jugada"))
+                    pbp_feed = gr.HTML(value=render_game_panels(None)[3])
 
-            dropdown_timer = gr.Timer(3.0)
-            auto_refresh = gr.Timer(5.0)
+            ui_timer = gr.Timer(UI_REFRESH_SECONDS)
 
-            outputs = [status_bar, scoreboard, feed, pbp_feed]
-            inputs = [game_selector, pause_toggle]
+        inputs = [selected_state, sig_state]
+        outputs = [
+            selected_state,
+            sig_state,
+            game_radio,
+            game_dropdown,
+            pause_btn,
+            status_bar,
+            scoreboard,
+            feed,
+            pbp_feed,
+        ]
+        quiet = {"show_progress": "hidden"}
 
-            game_selector.change(
-                refresh_interface, inputs=inputs, outputs=outputs
-            )
-            pause_toggle.change(
-                refresh_interface, inputs=inputs, outputs=outputs
-            )
-            refresh_btn.click(
-                refresh_interface, inputs=inputs, outputs=outputs
-            )
-            clear_btn.click(
-                clear_game_feed, inputs=inputs, outputs=outputs
-            )
-
-            dropdown_timer.tick(
-                update_dropdown, inputs=[game_selector], outputs=[game_selector]
-            )
-            auto_refresh.tick(
-                refresh_interface, inputs=inputs, outputs=outputs
-            )
+        demo.load(tick, inputs=inputs, outputs=outputs, **quiet)
+        ui_timer.tick(tick, inputs=inputs, outputs=outputs, **quiet)
+        game_radio.input(select_game, inputs=[game_radio, sig_state], outputs=outputs, **quiet)
+        game_dropdown.input(select_game, inputs=[game_dropdown, sig_state], outputs=outputs, **quiet)
+        pause_btn.click(toggle_pause, inputs=inputs, outputs=outputs, **quiet)
+        clear_btn.click(clear_game_feed, inputs=inputs, outputs=outputs, **quiet)
 
     return demo
 
 
 if __name__ == "__main__":
     threading.Thread(target=kinesis_worker, daemon=True).start()
+    threading.Thread(target=narrator_worker, daemon=True).start()
     demo = build_demo()
-    demo.launch(server_name="0.0.0.0", server_port=7860, css=CUSTOM_CSS)
+    demo.launch(
+        server_name=os.getenv("GRADIO_SERVER_NAME", "0.0.0.0"),
+        server_port=int(os.getenv("GRADIO_SERVER_PORT", "7860")),
+        css=CUSTOM_CSS,
+        theme=build_theme(),
+    )

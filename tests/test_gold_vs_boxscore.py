@@ -32,6 +32,7 @@ STATS = {
     "fta": "freeThrowsAttempted",
 }
 KNOWN_MISMATCHES: dict = {}
+PLUS_MINUS_STAT = "plusMinusPoints"
 
 if not (PBP_FILE.exists() and BOX_FILE.exists()):
     pytest.skip(
@@ -46,8 +47,12 @@ def _load(path: Path) -> dict:
 
 
 @pytest.fixture(scope="module")
-def gold() -> pl.DataFrame:
-    silver = parse_pbp_game(GAME_ID, "2023-24", _load(PBP_FILE))
+def silver() -> pl.DataFrame:
+    return parse_pbp_game(GAME_ID, "2023-24", _load(PBP_FILE))
+
+
+@pytest.fixture(scope="module")
+def gold(silver) -> pl.DataFrame:
     return aggregate_gold(silver)
 
 
@@ -95,3 +100,28 @@ def test_stat_matches_the_boxscore(col, gold, boxscore):
     ).with_columns(pl.col("got").fill_null(0))
     bad = joined.filter(pl.col("got") != pl.col("expected"))
     assert bad.height == 0, f"{col} differs for {bad.height} player(s):\n{bad}"
+
+
+def test_plus_minus_matches_the_boxscore(gold):
+    box = [
+        (int(p["personId"]), p["statistics"][PLUS_MINUS_STAT])
+        for team in (_load(BOX_FILE)["game"][t] for t in ("homeTeam", "awayTeam"))
+        for p in team["players"]
+        if p["statistics"].get(PLUS_MINUS_STAT) is not None
+    ]
+    if not box:
+        pytest.skip(f"fixture has no {PLUS_MINUS_STAT} (re-run fixtures/fetch_fixtures.py with it in STAT_KEYS)")
+    got = dict(gold.select("player_id", "plus_minus").iter_rows())
+    bad = {pid: (got.get(pid, 0), int(pm)) for pid, pm in box if got.get(pid, 0) != int(pm)}
+    assert not bad, f"plus_minus (gold, boxscore) differs: {bad}"
+
+
+def test_plus_minus_is_consistent_with_the_final_score(silver, gold):
+    """
+    Independent of the boxscore: with five players per side on the court at
+    every basket, a team's plus/minus values add up to 5 x its final margin.
+    """
+    final = silver.sort("period", "ordernumber").select("scorehome", "scoreaway").tail(1).row(0)
+    home, away = int(final[0]), int(final[1])
+    per_team = gold.group_by("team").agg(pl.col("plus_minus").sum())["plus_minus"].to_list()
+    assert sorted(per_team) == sorted([5 * (home - away), 5 * (away - home)])

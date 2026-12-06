@@ -14,6 +14,7 @@ provider "aws" {
     dynamodb = var.is_localstack ? var.localstack_endpoint : null
     iam      = var.is_localstack ? var.localstack_endpoint : null
     sts      = var.is_localstack ? var.localstack_endpoint : null
+    sqs      = var.is_localstack ? var.localstack_endpoint : null
   }
 
   default_tags {

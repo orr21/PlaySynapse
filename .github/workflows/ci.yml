@@ -1,0 +1,307 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# Cancel superseded runs of the same ref (new push to a PR / branch).
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Least privilege by default; jobs that need more declare it themselves.
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.12"
+  TERRAFORM_VERSION: "1.9.8"
+
+jobs:
+  lint:
+    name: Lint (ruff + terraform fmt)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Ruff
+        uses: astral-sh/ruff-action@v3
+        with:
+          args: check .
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Terraform fmt
+        run: terraform fmt -check -recursive -diff terraform
+
+  test:
+    name: Unit tests (py3.12)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: |
+            requirements-dev.txt
+            requirements.txt
+            pyproject.toml
+            airflow/requirements.txt
+            stream_processor/requirements.txt
+            nba_dashboard/requirements.txt
+            nba_live_app/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt pytest-cov
+
+      - name: Pytest (with coverage)
+        run: |
+          mkdir -p reports
+          pytest -q \
+            --junitxml=reports/junit.xml \
+            --cov=playsynapse --cov=stream_processor --cov=api \
+            --cov-report=term-missing:skip-covered \
+            --cov-report=xml:reports/coverage.xml
+
+      - name: Coverage summary
+        if: always()
+        run: |
+          {
+            echo "## Test coverage"
+            echo
+            coverage report --format=markdown --skip-covered || echo "_No coverage data._"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: test-results
+          path: reports/
+          if-no-files-found: warn
+
+  terraform:
+    name: Terraform (validate, tflint, IaC scan)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write # only this job uploads SARIF to code scanning
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Terraform init (no backend)
+        working-directory: terraform
+        run: terraform init -backend=false -input=false
+
+      - name: Terraform validate
+        working-directory: terraform
+        run: terraform validate
+
+      - uses: terraform-linters/setup-tflint@v4
+        with:
+          tflint_version: latest
+
+      # Non-blocking for now; flip continue-on-error once the baseline is clean.
+      - name: TFLint
+        continue-on-error: true
+        working-directory: terraform
+        run: |
+          tflint --init
+          tflint --format compact
+
+      # Soft-fail IaC scan; findings land in the Security tab (code scanning).
+      - name: Checkov
+        uses: bridgecrewio/checkov-action@v12
+        continue-on-error: true
+        with:
+          directory: terraform
+          framework: terraform
+          soft_fail: true
+          output_format: sarif
+          output_file_path: reports/checkov
+
+      - name: Upload SARIF
+        # Fork PRs get a read-only token, so uploading is best effort.
+        if: always() && hashFiles('reports/checkov/results_sarif.sarif') != ''
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: reports/checkov/results_sarif.sarif
+          category: checkov-terraform
+
+  docker:
+    name: Docker (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: airflow
+            context: .
+            dockerfile: airflow/Dockerfile
+          - name: stream-processor
+            context: .
+            dockerfile: stream_processor/Dockerfile
+          - name: api
+            context: .
+            dockerfile: api/Dockerfile
+          - name: nba-dashboard
+            context: ./nba_dashboard
+            dockerfile: nba_dashboard/Dockerfile
+          - name: nba-live-app
+            context: ./nba_live_app
+            dockerfile: nba_live_app/Dockerfile
+          - name: aws-console
+            context: ./aws_console
+            dockerfile: aws_console/Dockerfile
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: docker/setup-buildx-action@v3
+
+      # push: false + load: true -> image stays local for smoke test and Trivy.
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          push: false
+          load: true
+          tags: playsynapse-ci/${{ matrix.name }}:ci
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+
+      # The Airflow image does not bake DAGs in (they are synced to MWAA / mounted),
+      # so mount them read-only and make sure every DAG imports cleanly.
+      - name: Airflow DagBag import check
+        if: matrix.name == 'airflow'
+        run: |
+          docker run --rm \
+            -e AIRFLOW__CORE__LOAD_EXAMPLES=False \
+            -v "$PWD/airflow/dags:/opt/airflow/dags:ro" \
+            playsynapse-ci/airflow:ci \
+            python -c "from airflow.models import DagBag; d=DagBag('/opt/airflow/dags', include_examples=False); assert not d.import_errors, d.import_errors; print(len(d.dags))"
+
+      # Informational for now (exit-code 0); tighten to 1 once the baseline is clean.
+      - name: Trivy image scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: playsynapse-ci/${{ matrix.name }}:ci
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "0"
+
+  integration:
+    name: Integration (LocalStack)
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      localstack:
+        image: localstack/localstack:3.8
+        ports:
+          - 4566:4566
+        env:
+          SERVICES: s3,kinesis,dynamodb,iam,sts,sqs
+          DEBUG: "0"
+        options: >-
+          --health-cmd "curl -sf http://localhost:4566/_localstack/health"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+          --health-start-period 10s
+    env:
+      AWS_ENDPOINT_URL: http://localhost:4566
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_REGION: us-east-1
+      S3_BRONZE_BUCKET: playsynapse-bronze-local
+      S3_SILVER_BUCKET: playsynapse-silver-local
+      S3_GOLD_BUCKET: playsynapse-gold-local
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Provision LocalStack with Terraform
+        working-directory: terraform
+        run: |
+          terraform init -input=false
+          terraform apply -auto-approve -input=false \
+            -var-file=profiles/localstack.tfvars \
+            -var localstack_endpoint=http://localhost:4566
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: |
+            requirements-dev.txt
+            pyproject.toml
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      # Integration tests are marked @pytest.mark.integration (excluded by default via
+      # addopts). Until some exist pytest exits 5 ("no tests collected"); that is success.
+      - name: Pytest (integration)
+        run: |
+          set +e
+          pytest -m integration -q
+          rc=$?
+          if [ "$rc" -eq 5 ]; then
+            echo "No integration tests collected - treating as success."
+            exit 0
+          fi
+          exit "$rc"
+
+      - name: LocalStack logs
+        if: failure()
+        run: docker logs "${{ job.services.localstack.id }}" 2>&1 | tail -n 200
+
+  lambda-package:
+    name: Lambda package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Build Lambda zip
+        if: hashFiles('scripts/build_lambda.sh') != ''
+        run: bash scripts/build_lambda.sh
+
+      - name: Upload Lambda zip
+        if: hashFiles('scripts/build_lambda.sh') != ''
+        uses: actions/upload-artifact@v5
+        with:
+          name: stream_processor_lambda
+          path: dist/stream_processor_lambda.zip
+          if-no-files-found: error

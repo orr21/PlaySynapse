@@ -6,8 +6,8 @@ downloads play-by-play JSON, archives raw payloads to S3 Bronze, and updates
 the Silver and Gold Delta Lake tables on S3.
 """
 
-from datetime import date, datetime, timedelta
 import time
+from datetime import date, datetime, timedelta
 from typing import Any, Dict, List
 
 import polars as pl

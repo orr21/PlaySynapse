@@ -166,6 +166,20 @@ def format_clock(clock_raw: Any) -> str:
     return clock
 
 
+def _lower_or_none(value: Any) -> Optional[str]:
+    """Lowercased string of a raw value, or None when empty."""
+    text = str(value).strip().lower() if value is not None else ""
+    return text or None
+
+
+def _int_or_none(value: Any) -> Optional[int]:
+    """Int of a raw value when parseable, else None."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def enrich_event(
     data: Dict[str, Any],
     game_id: Optional[str] = None,
@@ -197,4 +211,16 @@ def enrich_event(
         "description": description,
         "ai_input": generar_prompt_nba(data, clock=clock),
         "ingestion_time": datetime.now().isoformat(),
+        # Optional structured fields so consumers need not parse the description.
+        "action_type": _lower_or_none(data.get("actionType")),
+        "sub_type": _lower_or_none(data.get("subType")),
+        "shot_result": _lower_or_none(data.get("shotResult")),
+        "team_tricode": data.get("teamTricode") or None,
+        "player_name": data.get("playerNameI") or data.get("playerName") or None,
+        "person_id": _int_or_none(data.get("personId")),
+        "action_number": _int_or_none(data.get("actionNumber")),
+        "score_home": _int_or_none(data.get("scoreHome")),
+        "score_away": _int_or_none(data.get("scoreAway")),
+        "home_tricode": team_info.get("home_tri") if team_info else None,
+        "away_tricode": team_info.get("away_tri") if team_info else None,
     }

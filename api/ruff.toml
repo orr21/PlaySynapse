@@ -1,0 +1,5 @@
+# Inherit the repo config; FastAPI's Depends()/Query() in defaults is the framework idiom.
+extend = "../pyproject.toml"
+
+[lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Query"]

@@ -1,0 +1,52 @@
+version: 2
+
+updates:
+  # ---- Python (pip) -------------------------------------------------------
+  - package-ecosystem: pip
+    directories:
+      - /
+      - /airflow
+      - /stream_processor
+      - /api
+      - /nba_dashboard
+      - /nba_live_app
+      - /aws_console
+    schedule:
+      interval: weekly
+    groups:
+      python-minor-patch:
+        update-types: [minor, patch]
+    open-pull-requests-limit: 10
+
+  # ---- Dockerfiles --------------------------------------------------------
+  - package-ecosystem: docker
+    directories:
+      - /airflow
+      - /stream_processor
+      - /api
+      - /nba_dashboard
+      - /nba_live_app
+      - /aws_console
+    schedule:
+      interval: weekly
+    groups:
+      docker-minor-patch:
+        update-types: [minor, patch]
+
+  # ---- GitHub Actions -----------------------------------------------------
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions-minor-patch:
+        update-types: [minor, patch]
+
+  # ---- Terraform providers ------------------------------------------------
+  - package-ecosystem: terraform
+    directory: /terraform
+    schedule:
+      interval: weekly
+    groups:
+      terraform-minor-patch:
+        update-types: [minor, patch]

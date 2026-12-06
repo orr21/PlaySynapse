@@ -10,13 +10,13 @@ and IAM credential chains (plus DynamoDB locking when DELTA_LOCK_TABLE is set).
 import os
 from typing import Any, Dict, Optional
 
-
 DEFAULT_AWS_REGION = "us-east-1"
 DEFAULT_BRONZE_BUCKET = "playsynapse-bronze-local"
 DEFAULT_SILVER_BUCKET = "playsynapse-silver-local"
 DEFAULT_GOLD_BUCKET = "playsynapse-gold-local"
 DEFAULT_KINESIS_RAW_STREAM = "nba-live-events"
 DEFAULT_KINESIS_GOLD_STREAM = "nba-gold-events"
+DEFAULT_STREAM_DLQ_NAME = "playsynapse-stream-dlq-local"
 
 
 def aws_region() -> str:
@@ -65,6 +65,29 @@ def kinesis_raw_stream() -> str:
 def kinesis_gold_stream() -> str:
     """Returns the enriched gold Kinesis Data Stream name."""
     return os.getenv("KINESIS_GOLD_STREAM", DEFAULT_KINESIS_GOLD_STREAM).strip() or DEFAULT_KINESIS_GOLD_STREAM
+
+
+def stream_dlq_url() -> Optional[str]:
+    """Returns the stream processor dead-letter SQS queue URL, or None when not configured."""
+    val = os.getenv("STREAM_DLQ_URL", "").strip()
+    return val or None
+
+
+def stream_dlq_name() -> str:
+    """Returns the stream processor dead-letter SQS queue name."""
+    return os.getenv("STREAM_DLQ_NAME", DEFAULT_STREAM_DLQ_NAME).strip() or DEFAULT_STREAM_DLQ_NAME
+
+
+def resolve_stream_dlq_url(sqs_client: Any) -> str:
+    """
+    Returns the dead-letter queue URL: STREAM_DLQ_URL when set, otherwise it is looked up
+    from STREAM_DLQ_NAME with sqs.get_queue_url (raises the botocore ClientError when the
+    queue does not exist).
+    """
+    url = stream_dlq_url()
+    if url:
+        return url
+    return sqs_client.get_queue_url(QueueName=stream_dlq_name())["QueueUrl"]
 
 
 def s3_storage_options() -> Dict[str, str]:

@@ -4,7 +4,7 @@ NBA Stats API Core.
 Handles direct HTTP requests to stats.nba.com and builds parameters for various endpoints.
 """
 
-from typing import Any, Dict, Optional
+from typing import Dict, Optional
 
 import requests
 

@@ -1,0 +1,6 @@
+fastapi==0.165.2
+uvicorn[standard]==0.55.0
+polars==2.2.0
+deltalake==1.7.0
+pyarrow==25.0.1
+boto3>=1.35.0
