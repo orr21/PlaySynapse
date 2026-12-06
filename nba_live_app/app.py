@@ -1,9 +1,9 @@
 """
 NBA Live Commentary App (Gradio).
 
-Consumes real-time game events from Kafka/Redpanda, uses the Groq API to generate
-"Andrés Montes" style commentary, and displays a broadcast-style live dashboard
-with live scoreboard, AI narration feed, and real-time play-by-play ticker.
+Consumes enriched real-time game events from Amazon Kinesis Data Streams
+('nba-gold-events'), uses Groq or Amazon Bedrock to generate "Andrés Montes"
+style commentary, and displays a broadcast-style live dashboard.
 """
 
 import json
@@ -14,10 +14,10 @@ from collections import deque
 from datetime import datetime
 from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 
+import boto3
+from botocore.exceptions import ClientError
 import gradio as gr
 from groq import Groq
-from kafka import KafkaConsumer
-from kafka.serializer import Deserializer
 
 from ui import (
     CUSTOM_CSS,
@@ -28,32 +28,63 @@ from ui import (
     render_status_bar,
 )
 
-__all__ = ["render_feed"]
+__all__ = ["render_feed", "get_montes_commentary"]
 
-REDPANDA_TOPIC = "nba_gold_events"
-REDPANDA_SERVER = os.getenv("REDPANDA_SERVER", "redpanda:9092")
+KINESIS_GOLD_STREAM = os.getenv("KINESIS_GOLD_STREAM", "nba-gold-events")
+AWS_REGION = os.getenv("AWS_REGION", "us-east-1")
+AWS_ENDPOINT_URL = os.getenv("AWS_ENDPOINT_URL", "").strip() or None
+
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "groq").strip().lower()
 GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.1-8b-instant")
+BEDROCK_MODEL_ID = os.getenv("BEDROCK_MODEL_ID", "meta.llama3-8b-instruct-v1:0")
 
-MAX_PENDING_EVENTS = 200  # Bounded buffer per game (unwatched games can't leak memory)
-MAX_LLM_EVENTS = 15  # Most recent events fed to the LLM per narration
-MAX_HISTORY = 6  # Previous narrations kept as LLM context
-MAX_LOGS = 50  # Narrations kept per game for the feed
-MAX_PLAY_LOGS = 40  # Raw play-by-play entries kept per game
-KAFKA_RETRY_SECONDS = 5
+MAX_PENDING_EVENTS = 200
+MAX_LLM_EVENTS = 15
+MAX_HISTORY = 6
+MAX_LOGS = 50
+MAX_PLAY_LOGS = 40
+KINESIS_POLL_SECONDS = 1.0
+KINESIS_RETRY_SECONDS = 5.0
 
 FALLBACK_COMMENTARY = "¡Daimiel, algo pasa en la centralita!"
 
+SYSTEM_PROMPT = """
+Eres un comentarista estrella de la NBA en español estilo narración televisiva.
+Tono: emocionante, fluido y natural, como si estuvieras en directo.
+
+REGLAS IMPORTANTES:
+- No enumeres jugadas.
+- No leas estadísticas como robot.
+- Conecta lo que está pasando con el MOMENTUM del partido.
+- Si un jugador está en racha, destácalo.
+- Si hay cambio de dinámica, dilo.
+- Si es clutch time, transmite tensión.
+- Sé breve pero impactante (máx 4-5 frases).
+- Evita repetir frases recientes.
+- Usa energía narrativa.
+"""
+
 _groq_client: Optional[Groq] = None
 _groq_lock = threading.Lock()
+_bedrock_client: Any = None
+_bedrock_lock = threading.Lock()
+
+
+def make_kinesis_client() -> Any:
+    """Creates a boto3 Kinesis client for LocalStack or AWS."""
+    kwargs: Dict[str, Any] = {"region_name": AWS_REGION}
+    if AWS_ENDPOINT_URL:
+        kwargs["endpoint_url"] = AWS_ENDPOINT_URL
+    access_key = os.getenv("AWS_ACCESS_KEY_ID", "").strip()
+    secret_key = os.getenv("AWS_SECRET_ACCESS_KEY", "").strip()
+    if access_key and secret_key:
+        kwargs["aws_access_key_id"] = access_key
+        kwargs["aws_secret_access_key"] = secret_key
+    return boto3.client("kinesis", **kwargs)
 
 
 def get_groq_client() -> Optional[Groq]:
-    """
-    Lazily creates the Groq client.
-
-    Returns:
-        Optional[Groq]: The client, or None if GROQ_API_KEY is not configured.
-    """
+    """Lazily creates the Groq client, or returns None if GROQ_API_KEY is unset."""
     global _groq_client
     api_key = os.environ.get("GROQ_API_KEY")
     if not api_key:
@@ -64,12 +95,23 @@ def get_groq_client() -> Optional[Groq]:
         return _groq_client
 
 
-class SharedState:
-    """Thread-safe state for sharing data between Kafka consumer and UI.
+def get_bedrock_client() -> Any:
+    """Lazily creates the Amazon Bedrock Runtime client."""
+    global _bedrock_client
+    with _bedrock_lock:
+        if _bedrock_client is None:
+            kwargs: Dict[str, Any] = {"region_name": os.getenv("BEDROCK_REGION", AWS_REGION)}
+            access_key = os.getenv("AWS_ACCESS_KEY_ID", "").strip()
+            secret_key = os.getenv("AWS_SECRET_ACCESS_KEY", "").strip()
+            if access_key and secret_key:
+                kwargs["aws_access_key_id"] = access_key
+                kwargs["aws_secret_access_key"] = secret_key
+            _bedrock_client = boto3.client("bedrock-runtime", **kwargs)
+        return _bedrock_client
 
-    Everything is keyed by game_id so several viewers can watch different games
-    at the same time without interfering with each other.
-    """
+
+class SharedState:
+    """Thread-safe state for sharing data between Kinesis consumer and UI."""
 
     def __init__(self):
         self.game_list: Dict[str, str] = {}
@@ -81,48 +123,22 @@ class SharedState:
         self.last_plays: Dict[str, str] = {}
         self.game_histories: Dict[str, List[str]] = {}
         self.narrating: Set[str] = set()
-        self.kafka_connected: bool = False
+        self.stream_connected: bool = False
         self.lock = threading.Lock()
 
 
 state = SharedState()
 
 
-def get_montes_commentary(
-    ai_input: str, game_history: Optional[List[str]] = None
-) -> str:
-    """
-    Generates NBA commentary using Groq LLM in the style of Andrés Montes.
-    """
+def _call_groq(ai_input: str, game_history: Optional[List[str]]) -> str:
     client = get_groq_client()
     if client is None:
         return FALLBACK_COMMENTARY
 
-    messages = [
-        {
-            "role": "system",
-            "content": """
-        Eres un comentarista estrella de la NBA en español estilo narración televisiva.
-        Tono: emocionante, fluido y natural, como si estuvieras en directo.
-
-        REGLAS IMPORTANTES:
-        - No enumeres jugadas.
-        - No leas estadísticas como robot.
-        - Conecta lo que está pasando con el MOMENTUM del partido.
-        - Si un jugador está en racha, destácalo.
-        - Si hay cambio de dinámica, dilo.
-        - Si es clutch time, transmite tensión.
-        - Sé breve pero impactante (máx 4-5 frases).
-        - Evita repetir frases recientes.
-        - Usa energía narrativa.
-        """,
-        }
-    ]
-
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     if game_history:
         for past_comment in game_history[-MAX_HISTORY:]:
             messages.append({"role": "assistant", "content": past_comment})
-
     messages.append({"role": "user", "content": ai_input})
 
     try:
@@ -138,8 +154,45 @@ def get_montes_commentary(
         return FALLBACK_COMMENTARY
 
 
+def _call_bedrock(ai_input: str, game_history: Optional[List[str]]) -> str:
+    try:
+        client = get_bedrock_client()
+        messages = []
+        if game_history:
+            for past_comment in game_history[-MAX_HISTORY:]:
+                messages.append({"role": "assistant", "content": [{"text": past_comment}]})
+        messages.append({"role": "user", "content": [{"text": ai_input}]})
+
+        res = client.converse(
+            modelId=BEDROCK_MODEL_ID,
+            system=[{"text": SYSTEM_PROMPT}],
+            messages=messages,
+            inferenceConfig={"temperature": 0.9, "maxTokens": 300},
+        )
+        content = res.get("output", {}).get("message", {}).get("content", [])
+        if content and isinstance(content[0], dict) and content[0].get("text"):
+            return content[0]["text"]
+        return FALLBACK_COMMENTARY
+    except Exception as e:
+        print(f"Error Bedrock: {e}", flush=True)
+        return FALLBACK_COMMENTARY
+
+
+def get_montes_commentary(
+    ai_input: str, game_history: Optional[List[str]] = None
+) -> str:
+    """
+    Generates NBA commentary in the style of Andrés Montes using the configured
+    LLM_PROVIDER ('groq' or 'bedrock').
+    """
+    provider = os.getenv("LLM_PROVIDER", LLM_PROVIDER).strip().lower()
+    if provider == "bedrock":
+        return _call_bedrock(ai_input, game_history)
+    return _call_groq(ai_input, game_history)
+
+
 def _decode_message(raw: bytes) -> Optional[Dict[str, Any]]:
-    """Deserializes a Kafka message, returning None if it is not a valid JSON object."""
+    """Deserializes a Kinesis record payload, returning None if invalid JSON dict."""
     try:
         value = json.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
@@ -147,80 +200,120 @@ def _decode_message(raw: bytes) -> Optional[Dict[str, Any]]:
     return value if isinstance(value, dict) else None
 
 
-class JsonEventDeserializer(Deserializer):
-    """kafka-python 3 deserializer: raw bytes -> event dict (None if invalid)."""
+def _ingest_event(ev: Dict[str, Any]) -> None:
+    g_id = ev.get("game_id")
+    if not g_id:
+        return
+    score = str(ev.get("score_display") or "0-0")
+    period = ev.get("period")
+    clock = str(ev.get("clock") or "00:00")
+    desc = str(ev.get("description") or "").strip()
+    hora_sys = datetime.now().strftime("%H:%M:%S")
+    nba_clock = f"{format_period(period)} · {clock}"
 
-    def deserialize(self, topic: str, headers: Any, data: bytes) -> Optional[Dict[str, Any]]:
-        return _decode_message(data) if data is not None else None
+    with state.lock:
+        if g_id not in state.game_list:
+            state.game_list[g_id] = ev.get("game_name") or g_id
+        state.current_scores[g_id] = score
+        state.current_clock[g_id] = (period, clock)
+        if desc:
+            state.last_plays[g_id] = desc
+            p_logs = state.play_logs.setdefault(g_id, [])
+            p_logs.insert(0, (hora_sys, nba_clock, score, desc))
+            del p_logs[MAX_PLAY_LOGS:]
+        state.pending_events.setdefault(
+            g_id, deque(maxlen=MAX_PENDING_EVENTS)
+        ).append(ev)
 
 
-def kafka_worker() -> None:
-    """Background thread that consumes events from Redpanda/Kafka, reconnecting on failure."""
+def kinesis_worker() -> None:
+    """Background thread that consumes enriched events from Amazon Kinesis."""
+    shard_iterators: Dict[str, str] = {}
     while True:
-        consumer = None
         try:
-            consumer = KafkaConsumer(
-                REDPANDA_TOPIC,
-                bootstrap_servers=[REDPANDA_SERVER],
-                value_deserializer=JsonEventDeserializer(),
-                auto_offset_reset="latest",
-            )
-            with state.lock:
-                state.kafka_connected = True
-            print(f"Kafka conectado a {REDPANDA_SERVER}", flush=True)
-            for message in consumer:
-                ev = message.value
-                if not ev:
+            client = make_kinesis_client()
+            if not shard_iterators:
+                resp = client.list_shards(StreamName=KINESIS_GOLD_STREAM)
+                for shard in resp.get("Shards", []):
+                    shard_id = shard["ShardId"]
+                    it_resp = client.get_shard_iterator(
+                        StreamName=KINESIS_GOLD_STREAM,
+                        ShardId=shard_id,
+                        ShardIteratorType="LATEST",
+                    )
+                    shard_iterators[shard_id] = it_resp["ShardIterator"]
+                if not shard_iterators:
+                    with state.lock:
+                        state.stream_connected = False
+                    time.sleep(KINESIS_RETRY_SECONDS)
                     continue
-                g_id = ev.get("game_id")
-                if not g_id:
-                    continue
-                score = str(ev.get("score_display") or "0-0")
-                period = ev.get("period")
-                clock = str(ev.get("clock") or "00:00")
-                desc = str(ev.get("description") or "").strip()
-                hora_sys = datetime.now().strftime("%H:%M:%S")
-                nba_clock = f"{format_period(period)} · {clock}"
-
                 with state.lock:
-                    if g_id not in state.game_list:
-                        state.game_list[g_id] = ev.get("game_name") or g_id
-                    state.current_scores[g_id] = score
-                    state.current_clock[g_id] = (period, clock)
-                    if desc:
-                        state.last_plays[g_id] = desc
-                        p_logs = state.play_logs.setdefault(g_id, [])
-                        p_logs.insert(0, (hora_sys, nba_clock, score, desc))
-                        del p_logs[MAX_PLAY_LOGS:]
-                    state.pending_events.setdefault(
-                        g_id, deque(maxlen=MAX_PENDING_EVENTS)
-                    ).append(ev)
+                    state.stream_connected = True
+                print(
+                    f"Kinesis conectado a '{KINESIS_GOLD_STREAM}' ({len(shard_iterators)} shard(s))",
+                    flush=True,
+                )
+
+            had_records = False
+            for shard_id in list(shard_iterators.keys()):
+                iterator = shard_iterators.get(shard_id)
+                if not iterator:
+                    continue
+                try:
+                    resp = client.get_records(ShardIterator=iterator, Limit=100)
+                except ClientError as exc:
+                    if exc.response.get("Error", {}).get("Code") == "ExpiredIteratorException":
+                        it_resp = client.get_shard_iterator(
+                            StreamName=KINESIS_GOLD_STREAM,
+                            ShardId=shard_id,
+                            ShardIteratorType="LATEST",
+                        )
+                        shard_iterators[shard_id] = it_resp["ShardIterator"]
+                        continue
+                    raise
+
+                next_it = resp.get("NextShardIterator")
+                if next_it:
+                    shard_iterators[shard_id] = next_it
+                else:
+                    shard_iterators.pop(shard_id, None)
+
+                for record in resp.get("Records", []):
+                    raw_data = record.get("Data")
+                    if raw_data is None:
+                        continue
+                    raw_bytes = raw_data if isinstance(raw_data, (bytes, bytearray)) else str(raw_data).encode("utf-8")
+                    ev = _decode_message(bytes(raw_bytes))
+                    if ev:
+                        had_records = True
+                        _ingest_event(ev)
+
+            if not had_records:
+                time.sleep(KINESIS_POLL_SECONDS)
+
         except Exception as e:
             with state.lock:
-                state.kafka_connected = False
+                state.stream_connected = False
+            shard_iterators.clear()
             print(
-                f"Error Kafka: {e}. Reintentando en {KAFKA_RETRY_SECONDS}s...",
+                f"Error Kinesis: {e}. Reintentando en {KINESIS_RETRY_SECONDS}s...",
                 flush=True,
             )
-        finally:
-            if consumer is not None:
-                try:
-                    consumer.close()
-                except Exception:
-                    pass
-        time.sleep(KAFKA_RETRY_SECONDS)
+            time.sleep(KINESIS_RETRY_SECONDS)
 
 
 def _snapshot_status(paused: bool) -> str:
     with state.lock:
-        kafka_ok = state.kafka_connected
+        stream_ok = state.stream_connected
         active_games = len(state.game_list)
-    groq_ok = bool(os.environ.get("GROQ_API_KEY"))
+    provider = os.getenv("LLM_PROVIDER", LLM_PROVIDER).strip().lower()
+    llm_ok = True if provider == "bedrock" else bool(os.environ.get("GROQ_API_KEY"))
     return render_status_bar(
-        kafka_connected=kafka_ok,
+        stream_connected=stream_ok,
         active_games=active_games,
-        groq_enabled=groq_ok,
+        llm_enabled=llm_ok,
         paused=paused,
+        llm_provider=provider,
     )
 
 
@@ -229,8 +322,6 @@ def refresh_interface(
 ) -> Tuple[str, str, str, str]:
     """
     Updates the UI with the latest events for the selected game.
-
-    The lock is only held to snapshot/update state, never while calling the LLM.
     """
     status_html = _snapshot_status(paused=paused)
 
@@ -321,9 +412,7 @@ def clear_game_feed(
 
 
 def update_dropdown(current: Optional[str] = None) -> Any:
-    """
-    Refreshes the dropdown choices as (name, game_id) tuples, keeping the current value.
-    """
+    """Refreshes the dropdown choices as (name, game_id) tuples."""
     with state.lock:
         choices = [(name, gid) for gid, name in state.game_list.items()]
     return gr.update(choices=choices, value=current)
@@ -331,14 +420,13 @@ def update_dropdown(current: Optional[str] = None) -> Any:
 
 def build_demo() -> gr.Blocks:
     """Constructs the Gradio Blocks application."""
-    # Gradio 6: css/theme/head are passed to launch(), not to gr.Blocks().
     with gr.Blocks(title="NBA AI Live · PlaySynapse") as demo:
         with gr.Column(elem_classes="ps-live-shell"):
             gr.HTML(
                 """
                 <div class="ps-live-header">
                     <h1 class="ps-live-title">🏀 NBA AI LIVE · EL CLUB DE LOS JUGONES</h1>
-                    <p class="ps-live-sub">Retransmisión en directo sobre Redpanda Streaming &amp; Narración Generativa Groq</p>
+                    <p class="ps-live-sub">Amazon Kinesis Streaming &amp; Narración Generativa (Groq / Bedrock)</p>
                 </div>
                 """
             )
@@ -409,6 +497,6 @@ def build_demo() -> gr.Blocks:
 
 
 if __name__ == "__main__":
-    threading.Thread(target=kafka_worker, daemon=True).start()
+    threading.Thread(target=kinesis_worker, daemon=True).start()
     demo = build_demo()
     demo.launch(server_name="0.0.0.0", server_port=7860, css=CUSTOM_CSS)

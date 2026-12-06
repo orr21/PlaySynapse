@@ -1,6 +1,6 @@
 """
 Pure UI rendering, formatting, and styling helpers for the NBA Live Commentary App.
-Kept free of Kafka, Groq, and Gradio runtime side effects for easy unit testing.
+Kept free of AWS/Kinesis, Groq, and Gradio runtime side effects for easy unit testing.
 """
 
 import html
@@ -360,30 +360,40 @@ def is_clutch_time(
 
 
 def render_status_bar(
-    kafka_connected: bool,
-    active_games: int,
-    groq_enabled: bool,
-    paused: bool,
+    stream_connected: bool = False,
+    active_games: int = 0,
+    llm_enabled: Optional[bool] = None,
+    paused: bool = False,
+    llm_provider: str = "groq",
+    kafka_connected: Optional[bool] = None,
+    groq_enabled: Optional[bool] = None,
 ) -> str:
     """
-    Renders the top stream, AI narrator, and playback status bar.
+    Renders the top Kinesis stream, AI narrator, and playback status bar.
     """
-    kafka_dot = "ps-dot-ok" if kafka_connected else "ps-dot-warn"
-    kafka_txt = "Stream Conectado" if kafka_connected else "Reconectando Kafka..."
+    connected = stream_connected if kafka_connected is None else kafka_connected
+    ai_ok = groq_enabled if llm_enabled is None else llm_enabled
+    provider = (llm_provider or "groq").strip().lower()
+
+    stream_dot = "ps-dot-ok" if connected else "ps-dot-warn"
+    stream_txt = "Kinesis Conectado" if connected else "Reconectando Kinesis..."
 
     games_word = "partido activo" if active_games == 1 else "partidos activos"
 
-    groq_dot = "ps-dot-ok" if groq_enabled else "ps-dot-warn"
-    groq_txt = "Groq AI Activo" if groq_enabled else "Sin GROQ_API_KEY (fallback)"
+    ai_dot = "ps-dot-ok" if ai_ok else "ps-dot-warn"
+    if provider == "bedrock":
+        ai_txt = "Bedrock AI Activo" if ai_ok else "Bedrock sin configurar"
+    else:
+        ai_txt = "Groq AI Activo" if ai_ok else "Sin GROQ_API_KEY (fallback)"
 
     play_dot = "ps-dot-muted" if paused else "ps-dot-live"
     play_txt = "En Pausa" if paused else "Auto-actualización"
 
     return (
         "<div class='ps-status-bar'>"
-        f"<span class='ps-status-pill'><span class='ps-dot {kafka_dot}'></span>{kafka_txt}</span>"
+        f"<span class='ps-status-pill'><span class='ps-dot {stream_dot}'></span>{stream_txt}</span>"
         f"<span class='ps-status-pill'>🏀 <b>{int(active_games)}</b> {games_word}</span>"
-        f"<span class='ps-status-pill'><span class='ps-dot {groq_dot}'></span>{groq_txt}</span>"
+        f"<span class='ps-status-pill'><span class='ps-dot {ai_dot}'></span>{ai_txt}</span>"
         f"<span class='ps-status-pill'><span class='ps-dot {play_dot}'></span>{play_txt}</span>"
         "</div>"
     )
@@ -468,7 +478,7 @@ def render_feed(
         return (
             "<div class='ps-empty-card'>"
             f"<div style='font-size:1rem; font-weight:700; color:#e2e8f0; margin-bottom:6px;'>Esperando narraciones de {html.escape(game_name)}...</div>"
-            "<div style='font-size:0.86rem;'>Las crónicas aparecerán aquí en cuanto lleguen jugadas desde Redpanda.</div>"
+            "<div style='font-size:0.86rem;'>Las crónicas aparecerán aquí en cuanto lleguen jugadas desde Amazon Kinesis.</div>"
             "</div>"
         )
 

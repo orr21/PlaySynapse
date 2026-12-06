@@ -1,95 +1,73 @@
 services:
-  # 1. ORQUESTADOR (Data Platform / Mage)
-  data_platform:
-    build:
-      context: ./data_platform
-      dockerfile: Dockerfile
-    container_name: data_platform
-    volumes:
-      - ./data_platform:/home/src
-    env_file: .env
+  # 1. LOCAL AWS CLOUD (LocalStack Community: S3, Kinesis, DynamoDB, IAM, STS)
+  localstack:
+    image: localstack/localstack:3.8
+    container_name: localstack
+    ports:
+      - "4566:4566"
     environment:
-      - AWS_ACCESS_KEY_ID=${MINIO_ROOT_USER}
-      - AWS_SECRET_ACCESS_KEY=${MINIO_ROOT_PASSWORD}
-    ports:
-      - "6789:6789"
-    depends_on:
-      redpanda:
-        condition: service_healthy
-      minio_init:
-        condition: service_completed_successfully
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-
-  # 2. STORAGE (Data Lake)
-  minio:
-    image: orr03/minio-tfm:v1
-    container_name: minio
-    ports:
-      - "9000:9000"
-      - "9001:9001"
-    env_file: .env
-    command: server /data --console-address ":9001"
+      - SERVICES=s3,kinesis,dynamodb,iam,sts
+      - DEFAULT_REGION=${AWS_REGION:-us-east-1}
+      - PERSISTENCE=1
     volumes:
-      - minio_data:/data
-
-  minio_init:
-    # Reuses the MinIO server image, which ships the mc client (minio/mc was removed from Docker Hub)
-    image: orr03/minio-tfm:v1
-    depends_on:
-      minio:
-        condition: service_started
-    env_file: .env
-    entrypoint: >
-      /bin/sh -c "
-      until (/usr/bin/mc alias set myminio http://minio:9000 ${MINIO_ROOT_USER} ${MINIO_ROOT_PASSWORD}) do echo 'Waiting for MinIO...' && sleep 1; done;
-      /usr/bin/mc mb --ignore-existing myminio/bronze;
-      /usr/bin/mc mb --ignore-existing myminio/silver;
-      /usr/bin/mc mb --ignore-existing myminio/gold;
-      exit 0;
-      "
-
-  # 3. STREAMING ENGINE (Redpanda - Kafka Compatible)
-  redpanda:
-    image: docker.redpanda.com/redpandadata/redpanda:v24.3.18
-    container_name: redpanda
-    command:
-      - redpanda start
-      - --smp 1
-      - --memory 1G
-      - --overprovisioned
-      - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092
-      - --advertise-kafka-addr internal://redpanda:9092,external://localhost:19092
-      - --pandaproxy-addr internal://0.0.0.0:8082,external://0.0.0.0:8083
-      - --advertise-pandaproxy-addr internal://redpanda:8082,external://localhost:8083
-      - --schema-registry-addr internal://0.0.0.0:8081,external://0.0.0.0:8084
-    ports:
-      - "19092:19092"
-      - "8081:8081"
-      - "8082:8082"
-      - "9644:9644"
+      - localstack_data:/var/lib/localstack
     healthcheck:
-      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true' || exit 1"]
+      test: ["CMD", "curl", "-f", "http://localhost:4566/_localstack/health"]
       interval: 10s
       timeout: 5s
       retries: 12
-      start_period: 15s
-    volumes:
-      - redpanda_data:/var/lib/redpanda/data
+      start_period: 10s
 
-  # 4. STREAMING UI
-  redpanda-console:
-    image: docker.redpanda.com/redpandadata/console:v2.8.5
-    container_name: redpanda_console
+  # 2. BATCH ORCHESTRATOR (Apache Airflow - MWAA-compatible DAGs)
+  airflow:
+    build:
+      context: .
+      dockerfile: airflow/Dockerfile
+    container_name: airflow
+    command: standalone
     ports:
       - "8080:8080"
+    env_file: .env
     environment:
-      KAFKA_BROKERS: redpanda:9092
+      - AIRFLOW__CORE__EXECUTOR=SequentialExecutor
+      - AIRFLOW__CORE__LOAD_EXAMPLES=False
+      - AIRFLOW__CORE__DAGS_FOLDER=/opt/airflow/dags
+      - PYTHONPATH=/opt/airflow
+      - AWS_REGION=${AWS_REGION:-us-east-1}
+      - AWS_ENDPOINT_URL=http://localstack:4566
+      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-test}
+      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-test}
+      - S3_BRONZE_BUCKET=${S3_BRONZE_BUCKET:-playsynapse-bronze-local}
+      - S3_SILVER_BUCKET=${S3_SILVER_BUCKET:-playsynapse-silver-local}
+      - S3_GOLD_BUCKET=${S3_GOLD_BUCKET:-playsynapse-gold-local}
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./playsynapse:/opt/airflow/playsynapse
+      - airflow_data:/opt/airflow/logs
     depends_on:
-      redpanda:
+      localstack:
         condition: service_healthy
 
-  # 5. NBA LIVE APP (Gradio)
+  # 3. STREAM PROCESSOR (ECS Fargate / AWS Lambda compatible Kinesis consumer)
+  stream_processor:
+    build:
+      context: .
+      dockerfile: stream_processor/Dockerfile
+    container_name: stream_processor
+    env_file: .env
+    environment:
+      - AWS_REGION=${AWS_REGION:-us-east-1}
+      - AWS_ENDPOINT_URL=http://localstack:4566
+      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-test}
+      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-test}
+      - S3_BRONZE_BUCKET=${S3_BRONZE_BUCKET:-playsynapse-bronze-local}
+      - KINESIS_RAW_STREAM=${KINESIS_RAW_STREAM:-nba-live-events}
+      - KINESIS_GOLD_STREAM=${KINESIS_GOLD_STREAM:-nba-gold-events}
+    depends_on:
+      localstack:
+        condition: service_healthy
+
+  # 4. NBA LIVE APP (Gradio: Kinesis Gold Consumer + Groq / Bedrock AI)
   nba_live_app:
     build:
       context: ./nba_live_app
@@ -99,12 +77,17 @@ services:
       - "7860:7860"
     env_file: .env
     environment:
-      - REDPANDA_SERVER=redpanda:9092
+      - AWS_REGION=${AWS_REGION:-us-east-1}
+      - AWS_ENDPOINT_URL=http://localstack:4566
+      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-test}
+      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-test}
+      - KINESIS_GOLD_STREAM=${KINESIS_GOLD_STREAM:-nba-gold-events}
+      - LLM_PROVIDER=${LLM_PROVIDER:-groq}
     depends_on:
-      redpanda:
+      localstack:
         condition: service_healthy
 
-  # 6. NBA DASHBOARD (Streamlit)
+  # 5. NBA DASHBOARD (Streamlit: Polars + Delta Lake on S3)
   nba_dashboard:
     build:
       context: ./nba_dashboard
@@ -114,11 +97,33 @@ services:
       - "8501:8501"
     env_file: .env
     environment:
-      - MINIO_ENDPOINT=http://minio:9000
+      - AWS_REGION=${AWS_REGION:-us-east-1}
+      - AWS_ENDPOINT_URL=http://localstack:4566
+      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-test}
+      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-test}
+      - S3_GOLD_BUCKET=${S3_GOLD_BUCKET:-playsynapse-gold-local}
     depends_on:
-      minio:
-        condition: service_started
+      localstack:
+        condition: service_healthy
+
+  # 6. AWS / LOCALSTACK RESOURCE CONSOLE (Streamlit: S3, Kinesis, DynamoDB, IAM)
+  aws_console:
+    build:
+      context: ./aws_console
+      dockerfile: Dockerfile
+    container_name: aws_console
+    ports:
+      - "8502:8502"
+    env_file: .env
+    environment:
+      - AWS_REGION=${AWS_REGION:-us-east-1}
+      - AWS_ENDPOINT_URL=http://localstack:4566
+      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-test}
+      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-test}
+    depends_on:
+      localstack:
+        condition: service_healthy
 
 volumes:
-  minio_data:
-  redpanda_data:
+  localstack_data:
+  airflow_data:
