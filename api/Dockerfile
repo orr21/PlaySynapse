@@ -1,5 +1,5 @@
 # Build context = repository root:  docker build -f api/Dockerfile -t playsynapse-api .
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 WORKDIR /app
 
